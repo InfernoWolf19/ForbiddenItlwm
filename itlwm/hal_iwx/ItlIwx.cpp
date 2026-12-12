@@ -7856,9 +7856,12 @@ static void awdlSlotDiagPublish()
 // The per-second data-path record (AWDLStallTimeline.hpp), sampled from the coex task. ITLAWDLTimeline holds the
 // last kLive seconds, newest last; ITLAWDLTimelineStall1..3 the seconds around the last three busy-then-quiet
 // moments; tools/compat/awdl_timeline.sh prints them with wall-clock times. Diagnostic only.
+static bool awdlSchedKeepalive;   // -itlschedkeepalive, see awdlPeerOnOurChannel
+static uint64_t awdlKeepaliveLastPresentUS;
+static uint32_t awdlSync149Sent, awdlSync149Present, awdlKeepaliveSends;
 static ItlAWDL::StallTimeline awdlTimeline;
 static uint64_t awdlTimelineNextUS;
-static char awdlTimelineText[8192];   // 40 lines of up to ~190 characters
+static char awdlTimelineText[10240];   // 40 lines of up to ~240 characters
 static constexpr unsigned kAwdlTimelineLive = 20;
 
 static void awdlTimelineFormat(const ItlAWDL::StallTimeline::Entry *const *entries, unsigned count)
@@ -7870,11 +7873,13 @@ static void awdlTimelineFormat(const ItlAWDL::StallTimeline::Entry *const *entri
         const T::Entry &e = *entries[i];
         awdlAppendFmt(awdlTimelineText, sizeof(awdlTimelineText), used,
                       "%s%u: tx %u ok %u f %u rx %u rr %u ba %u aw %u ska %u ses %u del %u n %u n80 %u air %u ack %u full %u"
-                      " | st %u q %u aq %u pl %u v %u p %u",
+                      " sy %u syp %u ka %u a149 %u a6 %u | st %u q %u aq %u pl %u v %u p %u",
                       i ? "; " : "", e.second, e.delta[T::kTx], e.delta[T::kTxOk], e.delta[T::kTxFail],
                       e.delta[T::kRx], e.delta[T::kRxRetry], e.delta[T::kBaTx], e.delta[T::kAway],
                       e.delta[T::kAskAway], e.delta[T::kSessions], e.delta[T::kDelba], e.delta[T::kBaNotif],
                       e.delta[T::kBaNotif80], e.delta[T::kAir], e.delta[T::kAcked], e.delta[T::kFullDefer],
+                      e.delta[T::kSync], e.delta[T::kSyncPresent], e.delta[T::kKeepalive], e.delta[T::kAf149],
+                      e.delta[T::kAf6],
                       e.state[T::kBaTxState], e.state[T::kQueued], e.state[T::kAggQueued], e.state[T::kPlanSlots], e.state[T::kPlanVersion], e.state[T::kPeer]);
     }
 }
@@ -7892,7 +7897,8 @@ static void awdlTimelineSample(struct iwx_softc *sc)
         awdlCoexDataTx, awdlCoexUcastOK, awdlCoexUcastFailed, awdlCoexDataRxUcast, awdlCoexDataRxRetry,
         awdlCoexBaTxFrames, awdlCoexGateAwayTicks, awdlCoexBaAsksSkippedAway, awdlSchedSpStarts,
         awdlCoexBaDelbas + awdlCoexBaTxDelbas, awdlCoexBaTxNotifs, awdlCoexBaTxVht80TwoStreamNotifs,
-        awdlCoexBaTxSentAir, awdlCoexBaTxAcked, awdlCoexBaTxPausedFullDeferrals,
+        awdlCoexBaTxSentAir, awdlCoexBaTxAcked, awdlCoexBaTxPausedFullDeferrals, awdlSync149Sent,
+        awdlSync149Present, awdlKeepaliveSends, awdlCoexTxOK, awdlCh6TxOK,
     };
     unsigned planSlots = 0;
     const uint32_t version = itlAWDLPlanVersion;
@@ -7928,6 +7934,13 @@ static void awdlTimelineSample(struct iwx_softc *sc)
         snprintf(key, sizeof(key), "ITLAWDLTimelineStall%uAt", slot + 1);
         root->setProperty(key, c.stalledAt, 32);
         root->setProperty("ITLAWDLTimelineStalls", awdlTimeline.stalls, 32);
+    }
+    if (awdlSchedKeepalive && uint32_t(now / 1000000ULL) % 2 == 0) {
+        char ka[160];
+        snprintf(ka, sizeof(ka), "on; sync frames on our channel %u, with the peer there by its schedule %u, keepalives %u; "
+                 "last with the peer there %llu ms ago", awdlSync149Sent, awdlSync149Present, awdlKeepaliveSends,
+                 awdlKeepaliveLastPresentUS ? (unsigned long long)((now - awdlKeepaliveLastPresentUS) / 1000) : 0ULL);
+        root->setProperty("ITLAWDLSchedKeepalive", ka);
     }
     if (awdlTimeline.filled && awdlTimeline.newest(0).second % 2 == 0) {
         const unsigned n = awdlTimeline.filled < kAwdlTimelineLive ? awdlTimeline.filled : kAwdlTimelineLive;
@@ -9238,6 +9251,27 @@ static bool awdlSchedSyncTxGated()
         awdlSchedSp && !awdlSchedSpOff && !awdlSchedSharedChannel && !awdlSchedPaused;
 }
 
+// -itlschedkeepalive (work set; -itlschedkeepaliveoff turns it off): Apple's peer code judges a peer by the RSSI of
+// its action frames, the 5 GHz average when it has one, else the 2.4 GHz one less 10 dB, and stops routing to a
+// peer below its edge for about 12 s. An iPhone in its Idle schedule is on 149 in only 5 of 16 entries; our 149
+// sync frames, held to the follower's sessions, then missed it, it judged us by our channel-6 frames (-56 - 10)
+// and removed us from NDP mid-send (2026-12-12, iPhone kernel: "REMOVE ... from NDP, Rssi:-70 < edgeRssi").
+// A real Mac's chip sends in every AW on the shared clock, so the iPhone hears it on 149 in any schedule. So:
+// each sync frame sent while the iPhone's schedule has it on our channel is noted; after kAwdlKeepaliveGapUS
+// without one, the next start of one of its AWs there gets a sync frame even outside a session.
+// (state declared above the timeline, which samples it)
+constexpr uint64_t kAwdlKeepaliveGapUS = 250000;
+static bool awdlCoexScheduleCurrent();
+// whether the schedule peer's sequence has it on our channel at `t` (offset 0 assumed until calibrated, as the
+// wire format defines).
+static bool awdlPeerOnOurChannel(uint64_t t)
+{
+    if (!awdlCoexScheduleCurrent() || !awdlCoexPeerSchedule.timingUsable(t, true))
+        return false;
+    uint64_t into = 0;
+    return awdlCoexPeerSchedule.presentForTiming(awdlCoexPeerSchedule.eawAt(t, &into));
+}
+
 // whether macOS's MI bitmap allows the slot we are in (one bit per slot, either of the two 16-slot sequences).
 static bool awdlMiSlotAllowed(uint64_t nowUS)
 {
@@ -9760,9 +9794,21 @@ awdlCoexTxTask(void *arg)
                 awdlSyncFirstHoldMaxUS = held;
             awdlSyncFirstHoldSinceUS = 0;
         }
+        const bool keepaliveDue = awdlSchedKeepalive && awdlSchedSyncTxGated() && awdlCoexData &&
+            sinceSync >= kAwdlAwSyncMinGapUS && taskNowUS - awdlKeepaliveLastPresentUS >= kAwdlKeepaliveGapUS &&
+            awdlCoexScheduleCurrent() &&
+            awdlCoexPeerSchedule.inPresentAwStart(taskNowUS, kAwdlAwSyncWindowUS, true);
         if (!syncHold && awdlCoexTxStaAdded && !awdlCoexInFlight && !awdlCoexTxHalted && !awdlStopping && awdlCoexAdded &&
-            taskNowUS >= awdlCoexTxPauseUntilUS && syncDue && awdlSchedFollowTxWindow(taskNowUS)) {
+            taskNowUS >= awdlCoexTxPauseUntilUS && (syncDue || keepaliveDue) &&
+            (keepaliveDue || awdlSchedFollowTxWindow(taskNowUS))) {
             awdlCoexLastSyncUS = taskNowUS;
+            ++awdlSync149Sent;
+            if (keepaliveDue)
+                ++awdlKeepaliveSends;
+            if (awdlPeerOnOurChannel(taskNowUS)) {
+                ++awdlSync149Present;
+                awdlKeepaliveLastPresentUS = taskNowUS;
+            }
             if (awdlSchedSyncTxGated())
                 ++awdlSchedSyncTxInSession;
             if (awTimed)
@@ -9846,6 +9892,14 @@ awdlCoexTxTask(void *arg)
             !dataActive && awdlCoexScheduleCurrent()) {
             // Wake for the phone's next AW on our channel, not just every 20 ms.
             const uint64_t untilAW = awdlCoexPeerSchedule.usUntilPresentAw(timerNowUS, awdlCoexAwSyncAssume);
+            if (untilAW)
+                nextMS = MIN(nextMS, MAX(1U, unsigned(untilAW / 1000)));
+        }
+        if (awdlSchedKeepalive && running && awdlCoexGeneration == sc->sc_generation && awdlCoexData &&
+            awdlSchedSyncTxGated() && awdlCoexScheduleCurrent() &&
+            timerNowUS - awdlKeepaliveLastPresentUS + 20000 >= kAwdlKeepaliveGapUS) {
+            // a keepalive is (nearly) due: wake for the iPhone's next AW on our channel.
+            const uint64_t untilAW = awdlCoexPeerSchedule.usUntilPresentAw(timerNowUS, true);
             if (untilAW)
                 nextMS = MIN(nextMS, MAX(1U, unsigned(untilAW / 1000)));
         }
@@ -27440,6 +27494,8 @@ iwx_attach(struct iwx_softc *sc, struct pci_attach_args *pa)
             }
             awdlSchedSkew = itlResFlag("-itlschedskew", kItlResDiag);
             awdlSchedSyncTx = itlResFlag("-itlschedsynctx", kItlResWork);
+            awdlSchedKeepalive = awdlSchedSyncTx && itlResFlag("-itlschedkeepalive", kItlResWork) &&
+                !PE_parse_boot_argn("-itlschedkeepaliveoff", &dummy, sizeof(dummy));
             awdlSyncFirst = awdlSchedSyncTx && PE_parse_boot_argn("-itlschedsyncfirst", &dummy, sizeof(dummy));
             awdlSchedSafe = itlResFlag("-itlschedsafe", kItlResWork);
             {   // itlschedstartdelay=N s (0-60), default 3
