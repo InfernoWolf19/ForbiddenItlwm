@@ -87,6 +87,7 @@ static bool awdlCoexAdded, awdlCoexTxStaAdded, awdlCoexInFlight, awdlCoexAddrApp
     awdlCoexPromiscUncertain,
     awdlCoexBaFilterOff, awdlCoexRemoveRequested, awdlStopping, awdlCoexLowLatency,
     awdlCoexAddrKnown, awdlCoexTx, awdlCoexTxHalted;
+static bool awdlMldHearing;
 // PR #47's same-channel window, which the listener teardown resets (merged after this harness was written).
 static struct {
     bool applied, restorePending;

@@ -40,6 +40,7 @@ enum { IWX_FW_CTXT_ACTION_ADD=1,IWX_FW_CTXT_ACTION_MODIFY=2,IWX_FW_CTXT_ACTION_R
 enum { IWX_MAC_FILTER_IN_PROMISC=1,IWX_MAC_FILTER_IN_CONTROL_AND_MGMT=2,IWX_MAC_FILTER_ACCEPT_GRP=4,IWX_MAC_FILTER_IN_BEACON=64,IWX_MAC_FILTER_IN_PROBE_REQUEST=4096 };
 static bool awdlCoexAddrKnown=true,awdlCoexBaFilterOff=false,awdlCoexBaTxEnabled=true,awdlCoexPromiscLive=false,awdlCoexPromiscUncertain=false;
 // -itlslotdiag is off in this harness; the MAC command only notes filter changes when it is on.
+static bool iwx_mld_api(const iwx_softc*){return false;}
 static bool awdlSlotDiag=false; static struct { void noteEvent(uint64_t,char,uint8_t){} } awdlSlotDiagState;
 static uint32_t awdlCoexToken=1;static unsigned awdlCoexFilter=3;
 static uint8_t awdlCoexAddr[6]={2,1,2,3,4,6},etherbroadcastaddr[6]={255,255,255,255,255,255};
@@ -186,4 +187,6 @@ a=s.index('iwx_rx_mpdu_mq(struct');b=s.index("\nvoid ItlIwx::",a);assert hashlib
 # only with the flag (one line changed; every receive check and the hand-off are unchanged).
 # The receive isolation's listener test moves into awdlCoexListenerFrame, shared with iwx_rx_mpdu_mq (same rule;
 # tests/awdl_scan_visibility.py runs it).
-a=s.index('iwx_rx_frame(struct');b=s.index("\nvoid ItlIwx::",a);assert hashlib.sha256(s[a:b].encode()).hexdigest()=='3e9ec82fe650681ac01234e625d0390bf0f1fa584440cfff61875ad44f5ce56a'
+# The MLD listener's link counts as hearing everything on its channel (awdlCoexHearsAll), and each unicast data frame
+# is timed for its BSSID rule (iwx_mld_awdl.h).
+a=s.index('iwx_rx_frame(struct');b=s.index("\nvoid ItlIwx::",a);assert hashlib.sha256(s[a:b].encode()).hexdigest()=='c6be47e06692f4809f14c0c95ad1ededa573e8140021cf61d0d152390f901626'

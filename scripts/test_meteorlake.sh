@@ -6,7 +6,7 @@ cd "$root"
 mkdir -p build/host-tests
 python3 -m unittest discover -s tests -v
 python3 scripts/verify_meteorlake.py itlwm/firmware
-for name in pnvm mld_mac mld_data phy_v4 scan_v16; do
+for name in pnvm mld_mac mld_data mld_awdl phy_v4 scan_v16; do
     binary="build/host-tests/test_${name}"
     clang++ -std=c++14 -Wall -Wextra -Werror -fsanitize=address,undefined \
         "tests/test_${name}.cpp" -o "$binary"

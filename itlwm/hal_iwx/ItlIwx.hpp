@@ -305,6 +305,11 @@ public:
                                const CoexBaQueueOwner * = nullptr);
     int     iwx_mld_remove_txqs(struct iwx_softc *, int, int, int);
     int     iwx_mld_txq_remove_fw(struct iwx_softc *, int, int);
+    int     awdlMldLock(struct iwx_softc *);
+    void    awdlMldUnlock(struct iwx_softc *);
+    int     awdlMldSend(struct iwx_softc *, uint8_t, uint8_t, const void *, uint16_t);
+    int     awdlMldCommand(struct iwx_softc *, uint32_t, uint32_t, uint16_t, const void *, uint32_t *);
+    void    awdlMldBssidStep(struct iwx_softc *);
     void    iwx_post_alive(struct iwx_softc *);
     int iwx_send_time_event_cmd(struct iwx_softc *sc,
                             const struct iwx_time_event_cmd *cmd);
