@@ -16,6 +16,11 @@ def extract_fn(signature: str) -> str:
 
 tvqm_fn = extract_fn("int ItlIwx::\niwx_tvqm_enable_txq(")
 ch6_fn = extract_fn("int ItlIwx::\nawdlCh6TxSetup(")
+mld_remove_fn = extract_fn("int ItlIwx::\niwx_mld_txq_remove_fw(")
+owner_start = source.index("#define IWX_MLD_QUEUE_OWNER_FREE")
+owners = "\n".join(line for line in source[owner_start:owner_start + 600].splitlines()
+                   if line.startswith("#define IWX_MLD_QUEUE_OWNER_"))
+assert owners.count("#define") == 5
 
 program = r"""
 #define AIRPORT_VTD 1
@@ -27,7 +32,10 @@ program = r"""
 #include <cstring>
 #include <string>
 #include <vector>
+#include "iwx_mld_data.h"
 
+// MLD_OWNERS
+#define IWX_WIDE_ID(grp, opcode) (((grp) << 8) | (opcode))
 #define htole16(x) static_cast<uint16_t>(x)
 #define htole32(x) static_cast<uint32_t>(x)
 #define htole64(x) static_cast<uint64_t>(x)
@@ -56,6 +64,7 @@ enum {
     IWX_DQA_AUX_QUEUE = 1,
     IWX_QID_MGMT = 1,
     IWX_STATION_ID = 0,
+    IWX_AUX_STA_ID = 1,
     IWX_MONITOR_STA_ID = 12,
     IWX_MIN_256_BA_QUEUE_SIZE_GEN3 = 1024,
     kAwdlBaStationId = 3,
@@ -159,7 +168,16 @@ struct iwx_softc {
     int first_data_qid = 1;
     iwx_tx_ring txq[8];
     TidData sc_tid_data[8];
+    bool sc_mld_queue_active[8] = {};
+    uint8_t sc_mld_queue_owner[8] = {}, sc_mld_queue_tid[8] = {}, sc_mld_queue_sta[8] = {};
+    int sc_mld_aux_qid = IWX_INVALID_QUEUE;
+    int init_task = 0;
 };
+static bool mldApi = false;
+static bool iwx_mld_api(const iwx_softc *) { return mldApi; }
+static int restartTasks = 0;
+static void *systq = nullptr;
+static void task_add(void *, int *) { ++restartTasks; }
 
 struct CoexBaQueueOwner { int generation, listener, peer, slot; };
 namespace ItlAWDL {
@@ -236,6 +254,22 @@ public:
         if (h->resp_pkt) { events.push_back("free-resp"); h->resp_pkt = nullptr; }
     }
     int iwx_send_cmd(iwx_softc *sc, iwx_host_cmd *h) {
+        if (mldApi) {   // only the new command exists in this firmware
+            assert(h->id == IWX_WIDE_ID(IWX_MLD_DATA_PATH_GROUP, IWX_MLD_SCD_QUEUE_CONFIG));
+            const auto *add = static_cast<const iwx_mld_txq_cfg_cmd *>(h->data[0]);
+            assert(h->len[0] == sizeof(*add) && iwx_mld_get_le32(&add->operation) == IWX_MLD_TXQ_ADD);
+            char buf[64];
+            snprintf(buf, sizeof(buf), "mld-add:0x%x:%u", iwx_mld_get_le32(&add->u.add.sta_mask), add->u.add.tid);
+            events.push_back(buf);
+            if (cmdSendErr) return cmdSendErr;
+            memset(&enableRespPkt, 0, sizeof(enableRespPkt));
+            if (cmdFailMask) enableRespPkt.hdr.group_id = IWX_CMD_FAILED_MSK;
+            reinterpret_cast<iwx_tx_queue_cfg_rsp *>(enableRespPkt.data)->queue_number = cmdAssignQid;
+            h->resp_pkt = &enableRespPkt;
+            if (bumpGenInCmd) ++sc->sc_generation;
+            if (setHwErrInCmd) sc->sc_flags |= IWX_FLAG_HW_ERR;
+            return 0;
+        }
         assert(h->id == IWX_SCD_QUEUE_CFG);
         const auto *cmd = static_cast<const iwx_tx_queue_cfg_cmd *>(h->data[0]);
         if (cmd->flags & IWX_TX_QUEUE_CFG_ENABLE_QUEUE) {
@@ -270,7 +304,16 @@ public:
         *status = IWX_ADD_STA_SUCCESS;
         return 0;
     }
-    int iwx_send_cmd_pdu(iwx_softc *, int cmd, int, size_t, void *data) {
+    int iwx_send_cmd_pdu(iwx_softc *, int cmd, int, size_t length, void *data) {
+        if (cmd == IWX_WIDE_ID(IWX_MLD_DATA_PATH_GROUP, IWX_MLD_SCD_QUEUE_CONFIG)) {
+            const auto *rm = static_cast<const iwx_mld_txq_cfg_cmd *>(data);
+            assert(mldApi && length == sizeof(*rm) && iwx_mld_get_le32(&rm->operation) == IWX_MLD_TXQ_REMOVE);
+            char buf[64];
+            snprintf(buf, sizeof(buf), "mld-remove:0x%x:%u", iwx_mld_get_le32(&rm->u.remove.sta_mask),
+                     iwx_mld_get_le32(&rm->u.remove.tid));
+            events.push_back(buf);
+            return 0;
+        }
         assert(cmd == IWX_REMOVE_STA);
         events.push_back("sta-remove:" + std::to_string(static_cast<iwx_rm_sta_cmd *>(data)->sta_id));
         return 0;
@@ -280,6 +323,7 @@ public:
     int iwx_tvqm_enable_txq_real(struct iwx_softc *sc, int tid, int ssn, uint32_t size,
                                  int stationId = 0, const CoexBaQueueOwner *owner = nullptr);
     int awdlCh6TxSetup(struct iwx_softc *sc);
+    int iwx_mld_txq_remove_fw(struct iwx_softc *sc, int sta_id, int tid);
 };
 
 int ItlIwx::iwx_tvqm_enable_txq(struct iwx_softc *sc, int tid, int ssn, uint32_t size,
@@ -288,6 +332,7 @@ int ItlIwx::iwx_tvqm_enable_txq(struct iwx_softc *sc, int tid, int ssn, uint32_t
     return iwx_tvqm_enable_txq_real(sc, tid, ssn, size, stationId, owner);
 }
 
+// MLD_REMOVE_FN
 // TVQM_FN
 // CH6_FN
 
@@ -310,6 +355,10 @@ static void resetEnv(iwx_softc &sc, DmaTag &dma) {
     awdlCoexSetupOk = true; awdlPeerCurrent = true;
     cmdFailMask = false; cmdSendErr = 0; cmdAssignQid = 2;
     bumpGenInCmd = false; setHwErrInCmd = false; bumpGenInFlush = false;
+    mldApi = false; restartTasks = 0;
+}
+static void freeRings(ItlIwx &driver, iwx_softc &sc) {
+    for (auto &ring : sc.txq) driver.iwx_free_tx_ring(&sc, &ring);
 }
 
 int main()
@@ -369,12 +418,59 @@ int main()
     assert(ret == EIO);
     assert(saw("flush:15:0xffff") && !saw("sta-remove:15"));
 
+    // 6. MLD API: a queue of each AWDL station is recorded with its station, beside the Wi-Fi station's on the same
+    //    TID, and a second one for the same station and TID is refused without asking the firmware.
+    resetEnv(sc, dma);
+    useRealTvqm = true; mldApi = true;
+    cmdAssignQid = 1;
+    assert(driver.iwx_tvqm_enable_txq(&sc, IWX_MGMT_TID, 0, IWX_DEFAULT_QUEUE_SIZE, IWX_STATION_ID) == 1);
+    cmdAssignQid = 4;
+    assert(driver.iwx_tvqm_enable_txq(&sc, IWX_MGMT_TID, 0, IWX_DEFAULT_QUEUE_SIZE, kAwdlCh6TxStaId) == 4);
+    assert(saw("mld-add:0x1:15") && saw("mld-add:0x8000:15"));
+    assert(sc.sc_mld_queue_active[4] && sc.sc_mld_queue_sta[4] == kAwdlCh6TxStaId && sc.sc_mld_queue_tid[4] == IWX_MGMT_TID &&
+           sc.sc_mld_queue_owner[4] == IWX_MLD_QUEUE_OWNER_AWDL);
+    assert(sc.sc_mld_queue_sta[1] == IWX_STATION_ID && sc.sc_mld_queue_owner[1] == IWX_MLD_QUEUE_OWNER_PEER_MGMT);
+    size_t sent = events.size();
+    cmdAssignQid = 5;
+    assert(driver.iwx_tvqm_enable_txq(&sc, IWX_MGMT_TID, 0, IWX_DEFAULT_QUEUE_SIZE, kAwdlCh6TxStaId) == -EBUSY);
+    assert(events.size() == sent);
+    // A number that another queue holds: the new pair is removed, and the old queue is untouched.
+    cmdAssignQid = 4;
+    assert(driver.iwx_tvqm_enable_txq(&sc, IWX_MGMT_TID, 0, IWX_DEFAULT_QUEUE_SIZE, IWX_MONITOR_STA_ID) == -EIO);
+    assert(saw("mld-remove:0x1000:15") && !saw("mld-remove:0x8000:15") && !restartTasks);
+    assert(sc.sc_mld_queue_active[4] && sc.sc_mld_queue_sta[4] == kAwdlCh6TxStaId);
+    freeRings(driver, sc);
+
+    // 7. MLD API: a queue the host rejects is flushed and removed in the firmware before its ring is freed.
+    resetEnv(sc, dma);
+    mldApi = true;
+    awdlCoexQueue = 2;
+    assert(driver.iwx_tvqm_enable_txq(&sc, IWX_MGMT_TID, 0, IWX_DEFAULT_QUEUE_SIZE, kAwdlCh6TxStaId) == -EIO);
+    before("mld-add:0x8000:15", "flush:15:0x8000");
+    before("flush:15:0x8000", "mld-remove:0x8000:15");
+    before("mld-remove:0x8000:15", "ring-free");
+    assert(dma.deferCount == 1 && !sc.sc_mld_queue_active[2]);
+
+    // 8. MLD API: nothing more is sent after a refused command, or once the firmware restarted or failed.
+    for (int mode = 0; mode < 4; ++mode) {
+        resetEnv(sc, dma);
+        mldApi = true;
+        awdlCoexQueue = 2;
+        cmdFailMask = mode == 0; cmdSendErr = mode == 1 ? EIO : 0;
+        bumpGenInCmd = mode == 2; setHwErrInCmd = mode == 3;
+        if (mode == 2) sc.txq[2].queued = 1;
+        assert(driver.iwx_tvqm_enable_txq(&sc, IWX_MGMT_TID, 0, IWX_DEFAULT_QUEUE_SIZE, kAwdlCh6TxStaId) < 0);
+        assert(saw("ring-free") && !saw("flush:15:0x8000") && !saw("mld-remove:0x8000:15"));
+        assert(!sc.sc_mld_queue_active[2]);
+    }
+
     std::puts("TVQM fail-path disable and awdlCh6TxSetup flush-before-REMOVE_STA: passed (host mocks only)");
     return 0;
 }
 """
 
 tvqm_renamed = tvqm_fn.replace("int ItlIwx::\niwx_tvqm_enable_txq(", "int ItlIwx::\niwx_tvqm_enable_txq_real(", 1)
+program = program.replace("// MLD_OWNERS", owners).replace("// MLD_REMOVE_FN", mld_remove_fn)
 program = program.replace("// TVQM_FN", tvqm_renamed).replace("// CH6_FN", ch6_fn)
 
 with tempfile.TemporaryDirectory(prefix="forbiddenitlwm-tvqm-") as directory:
@@ -382,5 +478,5 @@ with tempfile.TemporaryDirectory(prefix="forbiddenitlwm-tvqm-") as directory:
     src.write_text(program)
     out = Path(directory) / "test"
     subprocess.run(["xcrun", "clang++", "-std=c++14", "-fsanitize=address,undefined",
-                    str(src), "-o", str(out)], check=True)
+                    "-I" + str(root / "itlwm/hal_iwx"), str(src), "-o", str(out)], check=True)
     subprocess.run([str(out)], check=True)

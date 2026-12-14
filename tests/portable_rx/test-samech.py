@@ -127,9 +127,12 @@ import hashlib
 # by native_scan_notifications.py. Removing just those non-WCL blocks must leave
 # the WCL receive dispatcher exactly unchanged.
 import re
+# Meteor Lake (iwx_mld_mac.h): the firmware's refusal bit is taken off the command code and reported to the waiter, the
+# length check runs before anything reads the packet, the new context/queue/key answers are handled, and the alive,
+# PNVM and statistics notifications are checked for this firmware's versions.
 a=s.index('iwx_rx_pkt(struct');b=s.index("\nvoid ItlIwx::",a)
 wcl_dispatch=re.sub(r'#ifndef AIRPORT_WCL\n.*?#endif\n','',s[a:b],flags=re.S)
-assert hashlib.sha256(wcl_dispatch.encode()).hexdigest()=='6413a7f4d3d4d89b364bdbf0b3f51bcb429c399311c0b2ffa00078a18c977589'
+assert hashlib.sha256(wcl_dispatch.encode()).hexdigest()=='4330014d2e4906f31dc3b9188ab8153403b8294df6aee4c3cd4f13732e28d525'
 # iwx_rx_mpdu_mq: the next release adds only a read-only per-antenna signal tap (ITLAWDLChainRssi) after the RSSI,
 # and a read-only count of A-MSDU subframes with AWDL's BSSID inside the existing A-MSDU branch (ITLAWDLAmsduRx).
 # -itlrxdiag adds read-only counts of the frames already dropped as too short or failing hardware decryption.
