@@ -1,0 +1,136 @@
+name: Build ForbiddenItlwmEnhanced
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: 'macOS target to build'
+        required: true
+        default: 'tahoe'
+        type: choice
+        options:
+          - tahoe
+          - sequoia
+          - sonoma
+          - ventura
+          - all
+
+permissions:
+  contents: write
+
+jobs:
+  test:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run AWDL unit tests
+        run: python3 tools/test_awdl.py
+
+  build:
+    needs: test
+    runs-on: macos-15
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [tahoe, sequoia, sonoma, ventura]
+    steps:
+      - name: Check target filter
+        id: filter
+        run: |
+          INPUT_TARGET="${{ github.event.inputs.target || 'all' }}"
+          if [[ "$INPUT_TARGET" == "all" || "$INPUT_TARGET" == "${{ matrix.target }}" ]]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/checkout@v4
+        if: steps.filter.outputs.run == 'true'
+
+      - name: Fetch MacKernelSDK and Lilu DEBUG
+        if: steps.filter.outputs.run == 'true'
+        run: |
+          git clone --depth 1 https://github.com/acidanthera/MacKernelSDK.git MacKernelSDK
+          mkdir -p deps-tree
+          ln -s "$(pwd)/MacKernelSDK" deps-tree/MacKernelSDK
+          LILU_URL=$(python3 - <<'EOF'
+          import json, urllib.request
+          req = urllib.request.Request(
+              "https://api.github.com/repos/acidanthera/Lilu/releases/latest",
+              headers={"Accept": "application/vnd.github+json", "User-Agent": "ForbiddenItlwmEnhanced-CI"}
+          )
+          data = json.loads(urllib.request.urlopen(req).read())
+          for a in data.get("assets", []):
+              if a["name"].endswith("-DEBUG.zip"):
+                  print(a["browser_download_url"])
+                  break
+          EOF
+          )
+          test -n "$LILU_URL"
+          curl -fsSL "$LILU_URL" -o lilu-debug.zip
+          unzip -q lilu-debug.zip -d lilu-tmp
+          cp -R lilu-tmp/Lilu.kext deps-tree/Lilu.kext
+
+      - name: Build ForbiddenItlwm.kext (${{ matrix.target }})
+        if: steps.filter.outputs.run == 'true'
+        run: |
+          mkdir -p "dist/${{ matrix.target }}"
+          python3 tools/build.py --target "${{ matrix.target }}" --out "dist/${{ matrix.target }}" -j 4
+
+      - name: Build BTLEAdvFixup.kext (${{ matrix.target }})
+        if: steps.filter.outputs.run == 'true'
+        run: |
+          python3 tools/build_btleadv.py --target "${{ matrix.target }}" --out "dist/${{ matrix.target }}" --tree deps-tree
+
+      - name: Build AirPodsMode.app (x86_64)
+        if: steps.filter.outputs.run == 'true'
+        run: |
+          chmod +x tools/AirPodsMode/build.sh
+          ./tools/AirPodsMode/build.sh
+          cp -R tools/AirPodsMode/build/AirPodsMode.app "dist/${{ matrix.target }}/AirPodsMode.app"
+
+      - name: Package release archive
+        if: steps.filter.outputs.run == 'true'
+        run: |
+          cd "dist/${{ matrix.target }}"
+          shasum -a 256 \
+            ForbiddenItlwm.kext/Contents/MacOS/ForbiddenItlwm \
+            BTLEAdvFixup.kext/Contents/MacOS/BTLEAdvFixup \
+            AirPodsMode.app/Contents/MacOS/AirPodsMode > SHA256SUMS.txt
+          zip -r -y "../ForbiddenItlwmEnhanced-${{ matrix.target }}.zip" \
+            ForbiddenItlwm.kext \
+            BTLEAdvFixup.kext \
+            AirPodsMode.app \
+            SHA256SUMS.txt
+
+      - name: Upload artifact
+        if: steps.filter.outputs.run == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ForbiddenItlwmEnhanced-${{ matrix.target }}
+          path: dist/ForbiddenItlwmEnhanced-${{ matrix.target }}.zip
+
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" artifacts/*.zip \
+            --title "${GITHUB_REF_NAME}" \
+            --generate-notes

@@ -9,6 +9,7 @@ rm -rf "$APP_BUNDLE"
 mkdir -p "$APP_BUNDLE/Contents/MacOS"
 
 swiftc -O \
+    -target x86_64-apple-macos13.0 \
     -framework Cocoa \
     -framework CoreAudio \
     "$SCRIPT_DIR/main.swift" \
