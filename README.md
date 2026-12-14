@@ -6,6 +6,15 @@
 
 **AirDrop for Intel Wi-Fi cards on macOS.** ForbiddenItlwm is a fork of AirportItlwm that adds AWDL, the peer-to-peer Wi-Fi link AirDrop runs on. Apple's own Wi-Fi stack does the rest. Normal Wi-Fi stays connected while AirDrop works.
 
+## Fork Highlights (by mor3a)
+
+Built directly on upstream `retropineaple/ForbiddenItlwm` (`0.8.0-on-beta4`), adding:
+
+- **High-Quality AirPods Hands-Free (`-btleadvhfpcodec`)**: Enables `24 kHz AAC-ELD` (`UWBS`) and `16 kHz mSBC` (`WBS`) on Intel Bluetooth (`Alt 1` / `2-EV3`, page-independent pattern scanning, kernel USB isochronous RX re-framing, and BLE scan pause during active SCO) while keeping full `48 kHz` A2DP stereo quality.
+- **Fast Seamless Instant Hotspot (`-btleadvswirk`)**: Software IRK resolution for Intel Bluetooth controllers.
+- **Continuity Camera (`llw0`)**: Includes `0.8.0-on-beta4` `llw0` support + PR #163 + PR #165 (`-itlawdlrtgate -itlawdlrtnoch6`, or disable `llw0` anytime with `-itlawdlnollw`).
+- **AirPodsMode Menu Bar App ([`tools/AirPodsMode`](tools/AirPodsMode/README.md)) + Kernel `Auto-HandsFree Lock`**: Shows live codec/sample-rate & microphone status and provides an opt-in `Auto-HandsFree Lock` synced with `kern.btleadv_hfp_lock` in `BTLEAdvFixup.kext` — blocks unwanted HFP SCO setup while Built-in Mic is selected, and automatically lifts when you manually select AirPods Mic in macOS Sound Settings.
+
 > **New beta: [0.7.0-beta.4](https://github.com/retropineaple/ForbiddenItlwm/releases/tag/v0.7.0-beta.4).** Ventura 13.7.8 (22H730) gets experimental builds: Wi-Fi, Bluetooth and AirDrop discovery work there, but AirDrop sends and joining Instant Hotspot don't yet. Turning Bluetooth off and on no longer makes `bluetoothd` restart, and with `-btleadvirklist` Bluetooth mice and keyboards that reconnect with their public address are no longer ignored (#153, #156). AirDrop sends with short guard interval on 80 MHz (#154), a failed AirDrop queue setup no longer leaves a firmware queue behind (#148), and the opt-in `-itlwmrfkillpower` (Tahoe and Sequoia) shows Wi-Fi as off while the hardware airplane switch is on. Tahoe 26.7.4's build 25G424 is now verified. Works on macOS Tahoe 26.7.x and Sequoia 15.7.x and 15.8.x, with Sonoma 14.8.x test builds and Ventura 13.7.8 experimental builds; each macOS version has its own kexts. AirDrop still needs only `-btleadv` in `boot-args`. See the [CHANGELOG](CHANGELOG.md).
 
 ## ⚠️ Read this first
