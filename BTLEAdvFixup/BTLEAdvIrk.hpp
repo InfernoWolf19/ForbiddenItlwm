@@ -28,7 +28,8 @@ namespace BTLEAdv {
 enum : uint16_t { kOpVendorLeMeta = 0xfce9, kOpReadLocalVersion = 0x1001, kOpResolvingAdd = 0x2027,
                   kOpResolvingRemove = 0x2028, kOpResolvingClear = 0x2029, kOpResolutionEnable = 0x202d,
                   kOpPrivacyMode = 0x204e, kOpHciReset = 0x0c03, kOpCreateConnection = 0x0405,
-                  kOpDisconnect = 0x0406, kOpAcceptConnection = 0x0409, kOpExtScanEnable = 0x2042 };
+                  kOpDisconnect = 0x0406, kOpAcceptConnection = 0x0409, kOpExtScanEnable = 0x2042,
+                  kOpExtAdvEnable = 0x2039 };
 enum : uint8_t { kIrkSubAdd = 0x02, kIrkSubRemove = 0x03, kIrkSubClear = 0x04 };
 enum : uint8_t { kPrivacyModeNetwork = 0x00, kPrivacyModeDevice = 0x01 };
 enum : uint8_t { kEvtCommandComplete = 0x0e, kEvtConnectionComplete = 0x03, kEvtDisconnectionComplete = 0x05 };
