@@ -121,6 +121,10 @@ timeline_sample = block("static void awdlTimelineSample(struct iwx_softc *sc)")
 assert '"ITLAWDLPeerTlc"' in timeline_sample
 remove_peer = block("awdlCoexBaRemovePeer(struct iwx_softc *sc, ItlAWDL::PeerSlot &awdlPeer)")
 assert "awdlTlcSlot0Rate = 0;" in remove_peer
+ba_handle = block("awdlCoexBaHandle(struct iwx_softc *sc)")
+assert "awdlTlcSlot0Rate = 0;" in ba_handle
+coex_listener = block("awdlCoexListener(struct iwx_softc *sc, bool add)")
+assert "awdlTlcSlot0Rate = 0;" in coex_listener
 # Also verify atomic load/store on awdlCoexLlwUntilUS and session-gated awdlSchedSyncTxInSession.
 assert "__atomic_load_n(&awdlCoexLlwUntilUS" in source
 assert "__atomic_store_n(&awdlCoexLlwUntilUS" in source
