@@ -4334,6 +4334,8 @@ iwx_start_hw(struct iwx_softc *sc)
 }
 
 
+static void awdlMldResetHearing();
+
 void ItlIwx::
 iwx_stop_device(struct iwx_softc *sc)
 {
@@ -4405,6 +4407,7 @@ iwx_stop_device(struct iwx_softc *sc)
     
     iwx_prepare_card_hw(sc);
     
+    awdlMldResetHearing();
     if (sc->sc_mtl) {
         /* The device is stopped and DMA fenced before ring slots can be reused. */
         memset(sc->sc_cmd_error, 0, sizeof(sc->sc_cmd_error));
@@ -7942,6 +7945,7 @@ static void awdlMldNoteData()
 // its channel, so what it hears is kept from the station exactly as promiscuous receive is.
 static bool awdlMldHearing;
 static inline bool awdlCoexHearsAll() { return awdlCoexPromiscLive || awdlCoexPromiscUncertain || awdlMldHearing; }
+static void awdlMldResetHearing() { awdlMldHearing = false; }
 
 // With promiscuous receive (or a filter state the firmware may hold), a frame is the listener's if the firmware's
 // MAC mask names the listener and not the station, or if it came in on the listener's channel while the station is
@@ -15891,8 +15895,11 @@ iwx_phy_ctxt_cmd_v4(struct iwx_softc *sc, struct iwx_phy_ctxt *ctxt,
     const auto linksBack = [&](int result) -> int {
         if (!linksHeld)
             return result;
-        if (!result && linkGen == sc->sc_generation)
-            result = iwx_mld_awdl::phyRestore(awdlMld, ctxt->id, linkChannel, releasedLinks, linkSend);
+        if (linkGen == sc->sc_generation && releasedLinks) {
+            const int restoreErr = iwx_mld_awdl::phyRestore(awdlMld, ctxt->id, linkChannel, releasedLinks, linkSend);
+            if (!result)
+                result = restoreErr;
+        }
         awdlMldUnlock(sc);
         return result;
     };

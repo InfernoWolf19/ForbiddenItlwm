@@ -48,4 +48,12 @@ assert "scan_config->bcast_sta_id = IWX_AUX_STA_ID;" in scan_cfg
 # 5. No stale candidate debug tag.
 assert "AirportItlwmMtlCandidate" not in src
 
-print("awdl_mld_nonmld_isolation: non-MLD isolation and MLD BA/hot-path checks passed")
+# 6. PR #180 fixes: awdlMldHearing reset in iwx_stop_device, and iwx_phy_ctxt_cmd_v4 restores released links on error.
+stop_dev = extract("iwx_stop_device(struct iwx_softc *sc)")
+assert "awdlMldResetHearing();" in stop_dev
+assert "static void awdlMldResetHearing() { awdlMldHearing = false; }" in src
+phy_v4 = extract("iwx_phy_ctxt_cmd_v4(struct iwx_softc *sc, struct iwx_phy_ctxt *ctxt,")
+assert "if (linkGen == sc->sc_generation && releasedLinks)" in phy_v4
+assert "if (!result)\n                result = restoreErr;" in phy_v4
+
+print("awdl_mld_nonmld_isolation: non-MLD isolation and MLD BA/hot-path/PHY-restore checks passed")

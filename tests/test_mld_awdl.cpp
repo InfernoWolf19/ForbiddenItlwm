@@ -166,6 +166,12 @@ static int life(State &s, Firmware &f)
     f.phyChange(1);
     if ((err = phyRestore(s, 1, k149, released, send))) return err;
     CHECK(f.link[1].active && f.link[2].active && f.link[1].bssid[4] == 0x94);
+    // A failed PHY move (PHY_CONTEXT_CMD error): phyRestore still brings the released links back.
+    released = 0;
+    if ((err = phyRelease(s, 1, k149, &released, send))) return err;
+    CHECK(released == 6 && !f.link[1].active && !f.link[2].active);
+    if ((err = phyRestore(s, 1, k149, released, send))) return err;
+    CHECK(f.link[1].active && f.link[2].active && f.link[1].bssid[4] == 0x94);
     // The engine repeats its MAC command after a move: nothing is different, so nothing is sent.
     const unsigned before = f.calls;
     if ((err = macContext(s, listener(kModify), k149, kBad, send))) return err;
