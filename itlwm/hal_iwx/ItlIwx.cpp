@@ -1209,7 +1209,6 @@ bool ItlIwx::attach(IOPCIDevice *device)
     pci.workloop = getMainWorkLoop();
     const bool mtl = device->configRead16(kIOPCIConfigDeviceID) == 0x7e40;
     if (mtl) {
-        device->setProperty("AirportItlwmMtlCandidate", "fw83-mld-single-link-6");
         device->setProperty("AirportItlwmMtlStage", "dma-prepare");
     }
 #ifdef AIRPORT_VTD
@@ -6124,7 +6123,7 @@ iwx_ba_task(void *arg)
                 splx(s);
                 return;
             }
-            if (err) {
+            if (err && iwx_mld_api(sc)) {
                 XYLog("API 83 RX BAID remove failed for TID %d: %d\n",
                       tid, err);
                 sc->sc_flags |= IWX_FLAG_HW_ERR;
@@ -6167,7 +6166,12 @@ iwx_ba_task(void *arg)
                 ieee80211_addba_resp_refuse(ic, ni, tid,
                                             IEEE80211_STATUS_UNSPECIFIED);
             sc->ba_tx.start_tidmask &= ~(1 << tid);
-        } else if (sc->ba_tx.stop_tidmask & (1 << tid)) {
+        } else if (iwx_mld_api(sc) && (sc->ba_tx.stop_tidmask & (1 << tid))) {
+            (void)that->iwx_flush_sta_tids(sc, IWX_STATION_ID, 1U << tid);
+            if (generation != sc->sc_generation) {
+                splx(s);
+                return;
+            }
             err = that->iwx_mld_remove_txqs(sc, IWX_STATION_ID,
                 IWX_MLD_QUEUE_OWNER_PEER_DATA, tid);
             if (generation != sc->sc_generation) {
@@ -6176,6 +6180,8 @@ iwx_ba_task(void *arg)
             }
             if (err) {
                 XYLog("API 83 TXQ remove failed for TID %d: %d\n", tid, err);
+                sc->sc_flags |= IWX_FLAG_HW_ERR;
+                sc->ba_tx.stop_tidmask &= ~(1 << tid);
                 task_add(systq, &sc->init_task);
             } else {
                 sc->sc_tid_data[tid].qid = IWX_INVALID_QUEUE;
@@ -15739,8 +15745,6 @@ iwx_send_cmd(struct iwx_softc *sc, struct iwx_host_cmd *hcmd)
         itlFwCmdHistUS[slot] = awdlUptimeUS();
         itlFwCmdHistLen[slot] = hcmd->len[0];
     }
-    if (sc->sc_mtl)
-        sc->sc_pcitag->setProperty("AirportItlwmMtlLastCommand", (uint32_t)code, 32);
     async = hcmd->flags & IWX_CMD_ASYNC;
     idx = (ring->cur & (ring->ring_count - 1));
     desc = &ring->desc[idx];
@@ -15931,7 +15935,7 @@ iwx_send_cmd(struct iwx_softc *sc, struct iwx_host_cmd *hcmd)
 #endif
         if (generation != sc->sc_generation)
             return ENXIO;
-        if (!err && sc->sc_cmd_error[idx])
+        if (!err && iwx_mld_api(sc) && sc->sc_cmd_error[idx])
             err = sc->sc_cmd_error[idx];
         txdata->flags &= ~IWX_TXDATA_FLAG_CMD_WAITING;
         if (!err) {
@@ -15945,13 +15949,6 @@ out:
         ::free(sc->sc_cmd_resp_pkt[idx]);
         sc->sc_cmd_resp_pkt[idx] = NULL;
         sc->sc_cmd_resp_len[idx] = 0;
-    }
-    if (sc->sc_mtl) {
-        sc->sc_pcitag->setProperty("AirportItlwmMtlLastCommandError", (uint32_t)err, 32);
-        if (err && !sc->sc_pcitag->getProperty("AirportItlwmMtlFirstFailedCommand")) {
-            sc->sc_pcitag->setProperty("AirportItlwmMtlFirstFailedCommand", hcmd->id, 32);
-            sc->sc_pcitag->setProperty("AirportItlwmMtlFirstCommandError", (uint32_t)err, 32);
-        }
     }
     return err;
 }
@@ -18047,12 +18044,20 @@ iwx_config_umac_scan(struct iwx_softc *sc)
     scan_config->tx_chains = htole32(iwx_fw_valid_tx_ant(sc));
     scan_config->rx_chains = htole32(iwx_fw_valid_rx_ant(sc));
     
-    cmdver = iwx_lookup_cmd_ver(sc, IWX_LONG_GROUP, IWX_SCAN_CFG_CMD);
-    if (cmdver == IWX_FW_CMD_VER_UNKNOWN || cmdver < 5) {
-        uint8_t sta_ver = iwx_lookup_cmd_ver(sc, IWX_LONG_GROUP, IWX_ADD_STA);
-        scan_config->bcast_sta_id =
-            (sta_ver == IWX_FW_CMD_VER_UNKNOWN || sta_ver < 12) ? IWX_AUX_STA_ID : 0xff;
-    } /* SCAN_CFG v5 reserves bcast_sta_id; the zeroed value is required. */
+    if (iwx_mld_api(sc)) {
+        cmdver = iwx_lookup_cmd_ver(sc, IWX_LONG_GROUP, IWX_SCAN_CFG_CMD);
+        if (cmdver == IWX_FW_CMD_VER_UNKNOWN || cmdver < 5) {
+            uint8_t sta_ver = iwx_lookup_cmd_ver(sc, IWX_LONG_GROUP, IWX_ADD_STA);
+            scan_config->bcast_sta_id =
+                (sta_ver == IWX_FW_CMD_VER_UNKNOWN || sta_ver < 12) ? IWX_AUX_STA_ID : 0xff;
+        } /* SCAN_CFG v5 reserves bcast_sta_id; the zeroed value is required. */
+    } else {
+        cmdver = iwx_lookup_cmd_ver(sc, IWX_LONG_GROUP, IWX_ADD_STA);
+        if (cmdver == IWX_FW_CMD_VER_UNKNOWN || cmdver < 12)
+            scan_config->bcast_sta_id = IWX_AUX_STA_ID;
+        else
+            scan_config->bcast_sta_id = 0xff;
+    }
     
     hcmd.data[0] = scan_config;
     hcmd.len[0] = cmd_size;
@@ -26359,7 +26364,7 @@ iwx_rx_pkt(struct iwx_softc *sc, struct iwx_rx_data *data, struct mbuf_list *ml)
         if (!(qid & 0x80) && qid == IWX_DQA_CMD_QUEUE &&
             idx < sc->txq[qid].ring_count &&
             (sc->txq[qid].data[idx].flags & IWX_TXDATA_FLAG_CMD_PENDING)) {
-            if (fw_failed)
+            if (fw_failed && iwx_mld_api(sc))
                 sc->sc_cmd_error[idx] = EIO;
             if (iwx_mld_api(sc) &&
                 code == IWX_WIDE_ID(IWX_MLD_DATA_PATH_GROUP,
@@ -26972,11 +26977,6 @@ iwx_rx_pkt(struct iwx_softc *sc, struct iwx_rx_data *data, struct mbuf_list *ml)
                 
             default:
                 handled = 0;
-                if (sc->sc_mtl) {
-                    sc->sc_pcitag->setProperty("AirportItlwmMtlUnhandledCode", (uint32_t)code, 32);
-                    sc->sc_pcitag->setProperty("AirportItlwmMtlUnhandledGroup", (uint32_t)pkt->hdr.group_id, 32);
-                    sc->sc_pcitag->setProperty("AirportItlwmMtlUnhandledLength", (uint32_t)iwx_rx_packet_payload_len(pkt), 32);
-                }
                 XYLog("%s: unhandled firmware response 0x%x/0x%x "
                       "rx ring %d[%d]\n",
                       DEVNAME(sc), code, pkt->len_n_flags,

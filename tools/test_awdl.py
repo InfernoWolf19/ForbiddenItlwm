@@ -120,3 +120,4 @@ subprocess.run(["python3", str(root / "tests/btleadv_swirk_locking.py")], check=
 
 # The MLD firmware API (Meteor Lake): wire layouts, PNVM, and the AWDL translation against a model firmware.
 subprocess.run(["bash", str(root / "scripts/test_meteorlake.sh")], check=True)
+subprocess.run(["python3", str(root / "tests/awdl_mld_nonmld_isolation.py")], check=True)
