@@ -40,6 +40,7 @@ enum { IWX_FW_CTXT_ACTION_ADD=1,IWX_FW_CTXT_ACTION_MODIFY=2,IWX_FW_CTXT_ACTION_R
 enum { IWX_MAC_FILTER_IN_PROMISC=1,IWX_MAC_FILTER_IN_CONTROL_AND_MGMT=2,IWX_MAC_FILTER_ACCEPT_GRP=4,IWX_MAC_FILTER_IN_BEACON=64,IWX_MAC_FILTER_IN_PROBE_REQUEST=4096 };
 static bool awdlCoexAddrKnown=true,awdlCoexBaFilterOff=false,awdlCoexBaTxEnabled=true,awdlCoexPromiscLive=false,awdlCoexPromiscUncertain=false;
 // -itlslotdiag is off in this harness; the MAC command only notes filter changes when it is on.
+static bool iwx_mld_api(const iwx_softc*){return false;}
 static bool awdlSlotDiag=false; static struct { void noteEvent(uint64_t,char,uint8_t){} } awdlSlotDiagState;
 static uint32_t awdlCoexToken=1;static unsigned awdlCoexFilter=3;
 static uint8_t awdlCoexAddr[6]={2,1,2,3,4,6},etherbroadcastaddr[6]={255,255,255,255,255,255};
@@ -132,7 +133,7 @@ import re
 # PNVM and statistics notifications are checked for this firmware's versions.
 a=s.index('iwx_rx_pkt(struct');b=s.index("\nvoid ItlIwx::",a)
 wcl_dispatch=re.sub(r'#ifndef AIRPORT_WCL\n.*?#endif\n','',s[a:b],flags=re.S)
-assert hashlib.sha256(wcl_dispatch.encode()).hexdigest()=='4330014d2e4906f31dc3b9188ab8153403b8294df6aee4c3cd4f13732e28d525'
+assert hashlib.sha256(wcl_dispatch.encode()).hexdigest()=='e83c90c4ade3deb546ae159d7ae19c47fabeec077da603c869b9ea26f59ba181'
 # iwx_rx_mpdu_mq: the next release adds only a read-only per-antenna signal tap (ITLAWDLChainRssi) after the RSSI,
 # and a read-only count of A-MSDU subframes with AWDL's BSSID inside the existing A-MSDU branch (ITLAWDLAmsduRx).
 # -itlrxdiag adds read-only counts of the frames already dropped as too short or failing hardware decryption.
@@ -188,4 +189,6 @@ a=s.index('iwx_rx_mpdu_mq(struct');b=s.index("\nvoid ItlIwx::",a);assert hashlib
 # tests/awdl_scan_visibility.py runs it).
 # ITLAWDLTimeline: an AWDL action frame from an added peer is also counted (awdlTimelinePeerAction), for the
 # per-second timeline (a loop over the peer slots and one counter; every receive check and the hand-off are unchanged).
-a=s.index('iwx_rx_frame(struct');b=s.index("\nvoid ItlIwx::",a);assert hashlib.sha256(s[a:b].encode()).hexdigest()=='dfeb2a193ea7da074ac8b4b62e46252ef7cd8463e27e713f3f24a061b6a1c188'
+# The MLD listener's link counts as hearing everything on its channel (awdlCoexHearsAll), and each unicast data frame
+# is timed for its BSSID rule (iwx_mld_awdl.h).
+a=s.index('iwx_rx_frame(struct');b=s.index("\nvoid ItlIwx::",a);assert hashlib.sha256(s[a:b].encode()).hexdigest()=='f6c6a4b278e33b6596642e50328ebca1a93bdd57bbb5a73ec4d4f17dbc3ece11'
