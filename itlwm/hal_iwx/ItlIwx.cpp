@@ -241,6 +241,7 @@ static int awdlCoexBaTxResetting = -1;
 // it and the station. Without it, or if that channel can't be used, the listener shares the station's.
 constexpr int kAwdlCoexPhyId = 1;
 static bool awdlCoexMulti, awdlCoexMultiActive;
+static bool awdlUnassoc;
 static const char *awdlCoexMultiState = "off";
 static uint32_t awdlCoexPhyResult, awdlCoexMultiBindResult;
 // The listener's PHY context width. It applies only while that context's own command is being built:
@@ -4364,8 +4365,11 @@ iwx_stop_device(struct iwx_softc *sc)
     iwx_disable_rx_dma(sc);
 #ifndef AIRPORT_VTD
     iwx_reset_rx_ring(sc, &sc->rxq);
-    for (qid = 0; qid < nitems(sc->txq); qid++)
+    for (qid = 0; qid < nitems(sc->txq); qid++) {
         iwx_reset_tx_ring(sc, &sc->txq[qid]);
+        if (awdlUnassoc && qid > IWX_QID_MGMT)
+            iwx_free_tx_ring(sc, &sc->txq[qid]);
+    }
 #endif
     
     /* Make sure (redundant) we've released our request to stay awake */
@@ -4385,8 +4389,11 @@ iwx_stop_device(struct iwx_softc *sc)
 #ifdef AIRPORT_VTD
     sc->sc_pcitag->setBusMasterEnable(false);
     iwx_reset_rx_ring(sc, &sc->rxq);
-    for (qid = 0; qid < nitems(sc->txq); qid++)
+    for (qid = 0; qid < nitems(sc->txq); qid++) {
         iwx_reset_tx_ring(sc, &sc->txq[qid]);
+        if (awdlUnassoc && qid > IWX_QID_MGMT)
+            iwx_free_tx_ring(sc, &sc->txq[qid]);
+    }
 #endif
     
     /*
@@ -4644,6 +4651,8 @@ iwx_tvqm_enable_txq(struct iwx_softc *sc, int tid, int ssn, uint32_t size, int s
     uint8_t auxCommandVersion = IWX_FW_CMD_VER_UNKNOWN;
     bool spareMonitorAuxSlot = false;
     bool spareBaSlot = false;
+    bool staMgmtQueueActive = false;
+    int busyStationQueue = 0;
     bool fwQueueEnabled = false;
     const int enableGen = sc->sc_generation;
     int fwqid;
@@ -4801,16 +4810,19 @@ iwx_tvqm_enable_txq(struct iwx_softc *sc, int tid, int ssn, uint32_t size, int s
     if (stationId == kAwdlBaStationId)
         awdlLog("peer queue assigned %d write %u slot allowed %u busy %u\n", fwqid, wr_idx,
                 spareBaSlot ? 1U : 0U, (unsigned)sc->txq[fwqid].queued);
-    // In station mode the station's management queue is the auxiliary slot (1) with this firmware, so the
-    // listener's queue gets the next low number. Whatever number it gets, it must be one no host queue
-    // uses: not the command queue, not the station's management queue, and no TID's.
+    // In station mode with an active station (or legacy aux firmware), queue 1 is the station/aux
+    // management queue, so listener/peer/ch6 queues must not take sc->first_data_qid. On modern
+    // firmware (cmdver >= 12) while unassociated (-itlawdlunassoc), fwqid 1 is idle and free for AWDL queues.
+    staMgmtQueueActive = !awdlUnassoc || (sc->sc_flags & IWX_FLAG_STA_ACTIVE) != 0 ||
+        auxCommandVersion == IWX_FW_CMD_VER_UNKNOWN || auxCommandVersion < 12;
+    busyStationQueue = staMgmtQueueActive ? sc->first_data_qid : 0;
     if (awdlCoexTx && stationId == IWX_MONITOR_STA_ID && sc->sc_ic.ic_opmode == IEEE80211_M_STA) {
         if (!awdlCoexSetupCurrent(sc->sc_generation)) {
             failureStage = "stale";
             err = -ECANCELED;
             goto fail;
         }
-        bool used = fwqid <= 0 || fwqid == IWX_DQA_CMD_QUEUE || fwqid == sc->first_data_qid ||
+        bool used = fwqid <= 0 || fwqid == IWX_DQA_CMD_QUEUE || fwqid == busyStationQueue ||
             awdlCoexOrphanMatches(sc, fwqid) || awdlCh6TxQueueMatches(sc, fwqid);
         for (int t = 0; t < int(nitems(sc->sc_tid_data)); ++t)
             used |= sc->sc_tid_data[t].qid == fwqid;
@@ -4827,7 +4839,7 @@ iwx_tvqm_enable_txq(struct iwx_softc *sc, int tid, int ssn, uint32_t size, int s
     }
     if (awdlCoexData && ItlAWDL::isPeerStation(unsigned(stationId)) && sc->sc_ic.ic_opmode == IEEE80211_M_STA) {
         // A listener peer's queue: a number no host queue uses, like the listener's own, nor another peer's.
-        bool used = fwqid <= 0 || fwqid == IWX_DQA_CMD_QUEUE || fwqid == sc->first_data_qid ||
+        bool used = fwqid <= 0 || fwqid == IWX_DQA_CMD_QUEUE || fwqid == busyStationQueue ||
             awdlCoexOrphanMatches(sc, fwqid) || awdlCoexQueueMatches(sc, fwqid) ||
             awdlCh6TxQueueMatches(sc, fwqid) || awdlPeerForTxQueueInGen(sc, fwqid) != nullptr;
         for (int t = 0; t < int(nitems(sc->sc_tid_data)); ++t)
@@ -4841,7 +4853,7 @@ iwx_tvqm_enable_txq(struct iwx_softc *sc, int tid, int ssn, uint32_t size, int s
     if (stationId == kAwdlCh6TxStaId) {
         // channel 6's queue, a number no host queue uses, like the listener's.
         bool used = sc->sc_ic.ic_opmode != IEEE80211_M_STA || fwqid <= 0 || fwqid == IWX_DQA_CMD_QUEUE ||
-            fwqid == sc->first_data_qid || awdlCoexOrphanMatches(sc, fwqid) || awdlCoexQueueMatches(sc, fwqid) ||
+            fwqid == busyStationQueue || awdlCoexOrphanMatches(sc, fwqid) || awdlCoexQueueMatches(sc, fwqid) ||
             awdlPeerForTxQueueInGen(sc, fwqid) != nullptr ||
             (awdlMonitorQueue >= 0 && awdlMonitorGeneration == sc->sc_generation && fwqid == awdlMonitorQueue);   // station mode only, so no monitor-mode BA queue
         for (int t = 0; t < int(nitems(sc->sc_tid_data)); ++t)
@@ -4853,7 +4865,7 @@ iwx_tvqm_enable_txq(struct iwx_softc *sc, int tid, int ssn, uint32_t size, int s
             goto fail;
         }
     }
-    if ((fwqid <= sc->first_data_qid && !spareMonitorAuxSlot && !spareBaSlot) ||
+    if ((fwqid <= busyStationQueue && !spareMonitorAuxSlot && !spareBaSlot) ||
         sc->txq[fwqid].queued || wr_idx >= getTxQueueSize()) {
         err = -EIO;
         goto fail;
@@ -7003,6 +7015,13 @@ static bool awdlCoexSetupCurrent(int generation)
     return awdlCoexSetupToken == awdlCoexToken && awdlCoexAdded && !awdlStopping && awdlCoexSetupGen == generation;
 }
 static bool awdlCoexWant = true;
+static uint64_t awdlUnassocIdleSinceUS;
+static constexpr uint64_t kAwdlUnassocIdleSettleUS = 500000ULL;
+static constexpr uint64_t kAwdlUnassocDataScanHoldUS = 3000000ULL;
+static inline bool awdlCoexStateReady(const struct ieee80211com *ic)
+{
+    return ic->ic_state == IEEE80211_S_RUN || (awdlUnassoc && ic->ic_state == IEEE80211_S_SCAN);
+}
 static CTimeout *awdlCoexTimer;
 static struct task awdlCoexTaskEntry;
 static uint32_t awdlCoexAdds, awdlCoexRemoves, awdlCoexMacResult, awdlCoexBindResult, awdlCoexBindStatus;
@@ -7559,7 +7578,7 @@ static bool awdlCoexListenerFrame(struct ieee80211com *ic, bool chanValid, unsig
     const unsigned stationChannel = stationNode && stationNode->in_phyctxt && stationNode->in_phyctxt->channel ?
         unsigned(ieee80211_chan2ieee(ic, stationNode->in_phyctxt->channel)) : 0;
     const bool maskListenerOnly = maskValid && (mask & (1U << kAwdlCoexMacId)) && !(mask & 1U);
-    const bool channelListener = chanValid && stationChannel && chan == awdlCoexChannel &&
+    const bool channelListener = chanValid && awdlCoexChannel && chan == awdlCoexChannel &&
         stationChannel != awdlCoexChannel;
     return maskListenerOnly || channelListener;
 }
@@ -9209,7 +9228,7 @@ bool itlAWDLExecPlan(uint8_t *out)
         (awdlSchedHandle && !awdlSchedHandleOff && awdlSchedHandleAdded && awdlSchedHandleGen == awdlCoexGeneration &&
          awdlSchedSp && !awdlSchedSpOff);
     if (!out || !awdlSchedAdvertise || !scheduled || awdlSchedAwdlOff() || awdlSchedPaused ||
-        !awdlCoexMultiActive || !awdlSchedSpStation || awdlSchedSpStation == awdlCoexChannel ||
+        !awdlCoexMultiActive || (!awdlSchedSpStation && !awdlUnassoc) || awdlSchedSpStation == awdlCoexChannel ||
         awdlCoexChannel > 0xff || awdlSchedSpStation > 0xff) {
         ++awdlSchedAdvertiseRefused;
         return false;
@@ -9289,7 +9308,7 @@ bool itlAWDLAwStart(uint8_t *out, uint64_t *nextInUS)
     const bool scheduled = awdlSchedHandle && !awdlSchedHandleOff && awdlSchedHandleAdded &&
         awdlSchedHandleGen == awdlCoexGeneration && awdlSchedSp && !awdlSchedSpOff;
     if (!out || !nextInUS || !awdlSchedAwStart || !scheduled ||
-        !itlAWDLSyncOn || !awdlCoexMultiActive || !awdlCoexAddrKnown || !awdlSchedSpStation ||
+        !itlAWDLSyncOn || !awdlCoexMultiActive || !awdlCoexAddrKnown || (!awdlSchedSpStation && !awdlUnassoc) ||
         awdlCoexChannel > 0xff || awdlSchedSpStation > 0xff) {
         ++awdlSchedAwStartRefused;
         return false;
@@ -9512,8 +9531,8 @@ awdlCoexTxTask(void *arg)
     if (awdlStopping)
         return;
     struct ieee80211com *ic = &sc->sc_ic;
-    const bool running = (IC2IFP(ic)->if_flags & IFF_RUNNING) && ic->ic_state == IEEE80211_S_RUN &&
-        ic->ic_opmode == IEEE80211_M_STA && !(sc->sc_flags & (IWX_FLAG_HW_ERR | IWX_FLAG_SHUTDOWN | IWX_FLAG_RFKILL));
+    const bool running = (IC2IFP(ic)->if_flags & IFF_RUNNING) && awdlCoexStateReady(ic) &&
+        ic->ic_opmode == IEEE80211_M_STA && !awdlRx && !(sc->sc_flags & (IWX_FLAG_HW_ERR | IWX_FLAG_SHUTDOWN | IWX_FLAG_RFKILL));
     // The firmware's notice is the only thing that moves the listener off channel 6, and it may never come: none in
     // the 2 h after the 2026-11-21 10:21 boot (ITLAWDLCoexCountryNotices 0), so AWDL stayed on 6 at 20 MHz and
     // macOS called the phone "discovered on 2.4GHz only ... outside bubble". Linux doesn't wait for it: it reads
@@ -9552,6 +9571,17 @@ awdlCoexTxTask(void *arg)
         (!ItlAWDL::countryNoticeUsable(awdlCoexCountryNotice, awdlCoexCountrySource) ||
          ItlAWDL::mccEchoDue(awdlCoexCountryAnswers != 0, mccUptimeSeconds(), awdlCoexCountryAnswerSeconds)))
         that->awdlCoexCountryAnswer(sc);
+#ifdef AIRPORT_WCL
+    if (running && !awdlStopping && awdlUnassoc && ic->ic_state == IEEE80211_S_SCAN && awdlCoexProbe &&
+        awdlCoexWant && awdlCoexMulti && !awdlCoexAdded && awdlCoexBrokenGeneration != sc->sc_generation &&
+        awdlCoexStationTransitionGen != sc->sc_generation && awdlCoexAddingGen != sc->sc_generation &&
+        awdlCoexRemovingGen != sc->sc_generation && !awdlCoexRemoveRequested && !ic->ic_wcl_join_requested &&
+        !ic->ic_wcl_scan_requested && !(sc->sc_flags & (IWX_FLAG_SCANNING | IWX_FLAG_BGSCAN)) &&
+        awdlUnassocIdleSinceUS && awdlUptimeUS() - awdlUnassocIdleSinceUS >= kAwdlUnassocIdleSettleUS) {
+        awdlCoexStationReadyGen = sc->sc_generation;
+        (void)that->awdlCoexListener(sc, true);
+    }
+#endif
     if (running && !awdlStopping && awdlCoexAdded && awdlCoexGeneration == sc->sc_generation)
         that->awdlCoexRetarget(sc);
     if (awdlSchedSp && awdlSchedSpOff && awdlSchedResumeAtUS && running && !awdlStopping && awdlCoexAdded &&
@@ -9559,10 +9589,15 @@ awdlCoexTxTask(void *arg)
         awdlSchedResumeCheck(sc->sc_generation);
     {   // the Wi-Fi network's channel and width for ITLAWDLPeerTraffic
         const struct ieee80211_node *bss = ic->ic_bss;
-        const bool joined = running && bss && bss->ni_chan && bss->ni_chan != IEEE80211_CHAN_ANYC;
+        const bool joined = running && ic->ic_state == IEEE80211_S_RUN &&
+            bss && bss->ni_chan && bss->ni_chan != IEEE80211_CHAN_ANYC;
         awdlDiagWifiChannel = joined ? ieee80211_chan2ieee(ic, bss->ni_chan) : 0;
         awdlDiagWifiWidth = joined ? awdlChwMHz(bss->ni_chw) : 0;
     }
+    ic->ic_awdl_data_busy = running && !awdlStopping && awdlUnassoc && awdlCoexAdded &&
+        ic->ic_state == IEEE80211_S_SCAN && !awdlCoexMovePending &&
+        ((awdlPeer.added && awdlPeer.txBulk.bulk) ||
+         (awdlCoexLastDataUS && awdlUptimeUS() - awdlCoexLastDataUS < kAwdlUnassocDataScanHoldUS));
     if (awdlSchedSp && !awdlSchedSpOff && running && !awdlStopping && awdlCoexAdded &&
         awdlCoexGeneration == sc->sc_generation)
         that->awdlSchedSpTick(sc);
@@ -9877,9 +9912,11 @@ awdlCoexDataPump(struct iwx_softc *sc, unsigned budget)
     struct ieee80211com *ic = &sc->sc_ic;
     const int gen = sc->sc_generation;
     struct iwx_node *in = (struct iwx_node *)ic->ic_bss;
+    struct ieee80211_channel *pumpChan = awdlCoexMultiActive ? sc->sc_phyctxt[kAwdlCoexPhyId].channel :
+        (in && in->in_phyctxt ? in->in_phyctxt->channel : nullptr);
     if (!awdlCoexData || !awdlCoexTxStaAdded || !awdlCoexAdded || awdlCoexGeneration != gen || awdlCoexTxHalted ||
-        awdlStopping || awdlCoexQueue < 0 || awdlCoexQueue >= int(nitems(sc->txq)) || !in || !in->in_phyctxt ||
-        ic->ic_state != IEEE80211_S_RUN || ic->ic_opmode != IEEE80211_M_STA)
+        awdlStopping || awdlCoexQueue < 0 || awdlCoexQueue >= int(nitems(sc->txq)) || !in || !pumpChan ||
+        !awdlCoexStateReady(ic) || ic->ic_opmode != IEEE80211_M_STA || awdlRx)
         return;
     if (awdlUptimeUS() < awdlCoexTxPauseUntilUS) {
         (void)itlAWDLServiceTransmit(getController());
@@ -10391,6 +10428,8 @@ awdlCoexBaRemovePeer(struct iwx_softc *sc, ItlAWDL::PeerSlot &awdlPeer)
     if (txQueue >= 0 && txQueue < int(nitems(sc->txq)) && !flushErr && !rmErr) {
         awdlCoexBaTxResetting = txQueue;
         iwx_reset_tx_ring(sc, &sc->txq[txQueue]);
+        if (awdlUnassoc)
+            iwx_free_tx_ring(sc, &sc->txq[txQueue]);
         awdlCoexBaTxResetting = -1;
     }
     if (flushErr || rmErr)
@@ -13995,7 +14034,7 @@ iwx_rx_tx_ba_notif(struct iwx_softc *sc, struct iwx_rx_packet *pkt, struct iwx_r
               ba_res->retry_cnt));
     }
 
-    if (ic->ic_state != IEEE80211_S_RUN)
+    if (!awdlCoexStateReady(ic))
         return;
 
     if (!le16toh(ba_res->tfd_cnt))
@@ -15182,7 +15221,8 @@ iwx_tx_fill_cmd(struct iwx_softc *sc, struct iwx_node *in,
     struct ieee80211_rateset *rs = &ni->ni_rates;
     const struct iwx_rate *rinfo;
     int type = wh->i_fc[0] & IEEE80211_FC0_TYPE_MASK;
-    int min_ridx = iwx_rval2ridx(ieee80211_min_basic_rate(ic));
+    const bool hasChan = ic->ic_bss && ic->ic_bss->ni_chan != IEEE80211_CHAN_ANYC;
+    int min_ridx = hasChan ? iwx_rval2ridx(ieee80211_min_basic_rate(ic)) : IWX_RATE_6M_INDEX;
     int ridx, rate_flags;
     uint8_t cmdver;
     uint8_t hwrate;
@@ -15296,7 +15336,7 @@ iwx_tx_fill_cmd(struct iwx_softc *sc, struct iwx_node *in,
         rate_flags |= IWX_RATE_MCS_CCK_MSK_V1;
     // A per-frame line would flush the startup log during a monitor train.
     if (ic->ic_opmode != IEEE80211_M_MONITOR && !awdlCoexSending)
-        XYLog("%s hwrate: %d ridx: %d rate: %d minrate: %d\n", __FUNCTION__, hwrate, ridx, iwx_ridx2rate(rs, ridx) & IEEE80211_RATE_VAL, ieee80211_min_basic_rate(ic));
+        XYLog("%s hwrate: %d ridx: %d rate: %d minrate: %d\n", __FUNCTION__, hwrate, ridx, iwx_ridx2rate(rs, ridx) & IEEE80211_RATE_VAL, hasChan ? ieee80211_min_basic_rate(ic) : 12);
     *rate_n_flags = htole32(rate_flags | hwrate);
     
     return rinfo;
@@ -15853,7 +15893,7 @@ iwx_tx(struct iwx_softc *sc, mbuf_t m, struct ieee80211_node *ni, int ac, int mo
         ItlAWDL::PeerSlot &awdlPeer = *aggSlot;
         if (!awdlCoexBaSendingAgg || awdlPeer.txState != kCoexBaTxAgreed || !awdlPeer.added ||
             !awdlCoexAdded || awdlCoexGeneration != sc->sc_generation || !getMainWorkLoop()->inGate() ||
-            sc->sc_ic.ic_opmode != IEEE80211_M_STA || sc->sc_ic.ic_state != IEEE80211_S_RUN || mbuf_next(m) ||
+            sc->sc_ic.ic_opmode != IEEE80211_M_STA || !awdlCoexStateReady(&sc->sc_ic) || mbuf_next(m) ||
             mbuf_len(m) != mbuf_pkthdr_len(m) || mbuf_len(m) > (awdlAmsduFrame ? kAwdlAmsduTxBuffer : 2304U) ||
             (!awdlAmsduFrame && !awdlMonitorRequestValidCoex(m))) {
             mbuf_freem(m);
@@ -15864,7 +15904,7 @@ iwx_tx(struct iwx_softc *sc, mbuf_t m, struct ieee80211_node *ni, int ac, int mo
         ItlAWDL::ActionFrame decoded;
         if (!awdlCoexSending || !awdlCoexTxStaAdded || !awdlCoexAdded || awdlCoexGeneration != sc->sc_generation ||
             !getMainWorkLoop()->inGate() || sc->sc_ic.ic_opmode != IEEE80211_M_STA ||
-            sc->sc_ic.ic_state != IEEE80211_S_RUN || mbuf_next(m) || mbuf_len(m) != mbuf_pkthdr_len(m) ||
+            !awdlCoexStateReady(&sc->sc_ic) || mbuf_next(m) || mbuf_len(m) != mbuf_pkthdr_len(m) ||
             mbuf_len(m) > 2304 ||
             (awdlCoexSendingData ? !awdlCoexData || (!awdlMonitorRequestValidCoex(m) &&
                                                       !ItlAWDL::isAddbaFrame(mtod(m, const uint8_t *), mbuf_len(m)) &&
@@ -15877,7 +15917,7 @@ iwx_tx(struct iwx_softc *sc, mbuf_t m, struct ieee80211_node *ni, int ac, int mo
         // channel 6's frames: only a valid AWDL action frame, in the gate, while its station exists.
         ItlAWDL::ActionFrame decoded;
         if (!awdlCh6TxSending || !awdlCh6TxStaAdded || awdlCh6TxGen != sc->sc_generation || !getMainWorkLoop()->inGate() ||
-            sc->sc_ic.ic_opmode != IEEE80211_M_STA || sc->sc_ic.ic_state != IEEE80211_S_RUN || mbuf_next(m) ||
+            sc->sc_ic.ic_opmode != IEEE80211_M_STA || !awdlCoexStateReady(&sc->sc_ic) || mbuf_next(m) ||
             mbuf_len(m) != mbuf_pkthdr_len(m) || mbuf_len(m) > 2304 ||
             ItlAWDL::parseAction(mtod(m, const uint8_t *), mbuf_len(m), &decoded) != ItlAWDL::ParseResult::Valid) {
             mbuf_freem(m);
@@ -16028,11 +16068,13 @@ iwx_tx(struct iwx_softc *sc, mbuf_t m, struct ieee80211_node *ni, int ac, int mo
 #if NBPFILTER > 0
     if (sc->sc_drvbpf != NULL) {
         struct iwx_tx_radiotap_header *tap = &sc->sc_txtap;
-        uint16_t chan_flags;
+        struct ieee80211_channel *bpfChan = (awdlCh6TxQueue >= 0 && monitorQueue == awdlCh6TxQueue) ?
+            sc->sc_phyctxt[kAwdlSchedCh6PhyId].channel :
+            (awdlCoexMultiActive && monitorQueue >= 0) ? sc->sc_phyctxt[kAwdlCoexPhyId].channel : ni->ni_chan;
+        uint16_t chan_flags = bpfChan ? bpfChan->ic_flags : 0;
         
         tap->wt_flags = 0;
-        tap->wt_chan_freq = htole16(ni->ni_chan->ic_freq);
-        chan_flags = ni->ni_chan->ic_flags;
+        tap->wt_chan_freq = htole16(bpfChan ? bpfChan->ic_freq : 0);
         if (ic->ic_curmode != IEEE80211_MODE_11N)
             chan_flags &= ~IEEE80211_CHAN_HT;
         tap->wt_chan_flags = htole16(chan_flags);
@@ -18474,6 +18516,9 @@ iwx_scan(struct iwx_softc *sc)
         ieee80211_setmode(ic, IEEE80211_MODE_AUTO);
     
     sc->sc_flags |= IWX_FLAG_SCANNING;
+    awdlUnassocIdleSinceUS = 0;
+    ic->ic_wcl_scan_in_progress = true;
+    ic->ic_awdl_data_busy = false;
     if (ifp->if_flags & IFF_DEBUG)
         XYLog("%s: %s -> %s\n", ifp->if_xname,
               ieee80211_state_name[ic->ic_state],
@@ -18545,6 +18590,12 @@ iwx_enable_mgmt_queue(struct iwx_softc *sc)
         sc->first_data_qid = IWX_QID_MGMT - 1;
     else
         sc->first_data_qid = IWX_QID_MGMT;
+    // Unassociated AWDL queues can legitimately reuse and free queue 1 while no STA is active.
+    if (awdlUnassoc && !sc->txq[sc->first_data_qid].ring_count) {
+        err = iwx_alloc_tx_ring(sc, &sc->txq[sc->first_data_qid], sc->first_data_qid);
+        if (err)
+            return err;
+    }
     err = iwx_enable_txq(sc, IWX_STATION_ID,
                          sc->first_data_qid, IWX_MGMT_TID,
                          sc->txq[sc->first_data_qid].ring_count);
@@ -19631,8 +19682,8 @@ awdlCoexMacSend(struct iwx_softc *sc, uint32_t action)
         // both channels), and dedicated mode, where data arrives, is always promiscuous. On the station's
         // own channel it would take the station's frames from it (iface108), so not there.
         struct ieee80211_channel *stationChan = in && in->in_phyctxt ? in->in_phyctxt->channel : nullptr;
-        promiscWanted = awdlCoexFilter == 3 && !awdlCoexBaFilterOff && awdlCoexOwnChan && stationChan &&
-            (ieee80211_chan2ieee(ic, awdlCoexOwnChan) != ieee80211_chan2ieee(ic, stationChan) ||
+        promiscWanted = awdlCoexFilter == 3 && !awdlCoexBaFilterOff && awdlCoexOwnChan &&
+            (!stationChan || ieee80211_chan2ieee(ic, awdlCoexOwnChan) != ieee80211_chan2ieee(ic, stationChan) ||
              sameChannelProbe);
         mac.filter_flags = htole32(awdlCoexFilter == 0 ?
             IWX_MAC_FILTER_IN_PROMISC | IWX_MAC_FILTER_IN_CONTROL_AND_MGMT | IWX_MAC_FILTER_ACCEPT_GRP |
@@ -20633,7 +20684,8 @@ awdlSchedSpTick(struct iwx_softc *sc)
     struct iwx_node *in = (struct iwx_node *)ic->ic_bss;
     const unsigned stationChannel = in && in->in_phyctxt && in->in_phyctxt->channel ?
         unsigned(ieee80211_chan2ieee(ic, in->in_phyctxt->channel)) : 0;
-    if (!awdlCoexMultiActive || !stationChannel || awdlCoexMovePending ||
+    const bool stationOrUnassoc = stationChannel != 0 || (awdlUnassoc && ic->ic_state == IEEE80211_S_SCAN);
+    if (!awdlCoexMultiActive || !stationOrUnassoc || awdlCoexMovePending ||
         awdlCoexTxHalted || awdlCoexBrokenGeneration == gen) {
         awdlStartNote(1, awdlUptimeUS(), awdlSchedFollowStartedUS != 0);   // station/listener not ready
         return;
@@ -20723,8 +20775,12 @@ awdlSchedSpTick(struct iwx_softc *sc)
             awdlSchedFollowStartedUS = now;
             awdlSchedSpPublish();
         }
-        if (awdlSchedCh6)
-            (void)awdlSchedCh6Ensure(sc);   // channel 6 is optional
+        if (awdlSchedCh6) {
+            if (awdlCoexChannel == kAwdlSchedCh6Channel)
+                awdlSchedCh6Remove(sc);
+            else
+                (void)awdlSchedCh6Ensure(sc);   // channel 6 is optional
+        }
         awdlSchedFollowPlan(sc, now);
     }
 }
@@ -20818,7 +20874,8 @@ awdlSchedCh6Ensure(struct iwx_softc *sc)
         return true;
     }
     awdlSchedCh6Added = false;
-    if (!awdlSchedHandleAdded || awdlSchedHandleGen != gen || !awdlCoexMultiActive || awdlCoexMovePending)
+    if (!awdlSchedHandleAdded || awdlSchedHandleGen != gen || !awdlCoexMultiActive || awdlCoexMovePending ||
+        awdlCoexChannel == kAwdlSchedCh6Channel)
         return false;
     struct ieee80211_channel *six = &ic->ic_channels[kAwdlSchedCh6Channel];
     if (!six->ic_flags) {
@@ -20934,7 +20991,7 @@ awdlCh6TxSetup(struct iwx_softc *sc)
         awdlCh6TxStaAdded = false;
         awdlCh6TxQueue = -1;
     }
-    if (!awdlSchedCh6Added || awdlSchedCh6Gen != gen || awdlStopping || sc->sc_ic.ic_state != IEEE80211_S_RUN)
+    if (!awdlSchedCh6Added || awdlSchedCh6Gen != gen || awdlStopping || !awdlCoexStateReady(&sc->sc_ic))
         return ECANCELED;
     ++awdlCh6TxSetups;
     struct iwx_add_sta_cmd cmd;
@@ -21009,6 +21066,8 @@ awdlCh6TxTeardown(struct iwx_softc *sc)
     if (awdlCh6TxQueue >= 0 && awdlCh6TxQueue < int(nitems(sc->txq))) {
         if (!flushErr && !rmErr) {
             iwx_reset_tx_ring(sc, &sc->txq[awdlCh6TxQueue]);
+            if (awdlUnassoc)
+                iwx_free_tx_ring(sc, &sc->txq[awdlCh6TxQueue]);
             awdlCh6TxQueue = -1;
         } else {
             // The firmware may still own the queue: keep its number reserved (and its completions handled) and
@@ -21030,7 +21089,7 @@ awdlCh6TxSend(struct iwx_softc *sc, uint64_t nowUS)
     if (!awdlSchedCh6Tx || awdlCh6TxOff || !awdlCh6TxStaAdded || awdlCh6TxGen != gen || awdlCh6TxQueue < 0 ||
         awdlCh6TxQueue >= int(nitems(sc->txq)) || !awdlSchedCh6Added || awdlSchedCh6Gen != gen || awdlStopping ||
         !awdlCoexAdded || !awdlCoexTxStaAdded || awdlCoexTxHalted || !awdlCoexAddrApplied ||
-        ic->ic_state != IEEE80211_S_RUN || !ic->ic_bss)
+        !awdlCoexStateReady(ic) || !ic->ic_bss)
         return;
     if (!awdlSchedSpActive || !awdlSchedSpStartUS || awdlSchedSpMacId != kAwdlSchedCh6MacId ||
         awdlCh6TxServedSessionUS == awdlSchedSpStartUS)
@@ -21460,7 +21519,8 @@ awdlSchedFollowPlan(struct iwx_softc *sc, uint64_t nowUS)
         memcpy(ch6Plan, plan, sizeof(ch6Plan));
         unsigned ch6PeerAdded = 0;
         const bool ch6Allowed = ItlAWDL::ch6SessionAllowed(
-            awdlSchedCh6 && awdlSchedCh6Added && awdlSchedCh6Gen == sc->sc_generation,
+            awdlSchedCh6 && awdlSchedCh6Added && awdlSchedCh6Gen == sc->sc_generation &&
+            awdlCoexChannel != kAwdlSchedCh6Channel,
             uint8_t(awdlSchedSpStation), kAwdlSchedCh6Channel);
         if (awdlSchedCh6Peer && usable && ch6Allowed && awdlCoexPeer5GUS && nowUS - awdlCoexPeer5GUS < kAwdlSchedCh6PeerFreshUS) {
             for (unsigned n = 0; n < 16; ++n)
@@ -21637,7 +21697,7 @@ awdlSchedFollowTask(void *arg)
     const bool planMoved = requestGen != sc->sc_generation || requestToken != awdlCoexToken ||
         requestPlan != itlAWDLPlanVersion;
     const bool busy = awdlSchedSpActive || awdlSchedSpAwaitStart || awdlCoexMovePending;
-    const bool state = awdlSchedPaused || awdlCoexTxHalted || sc->sc_ic.ic_state != IEEE80211_S_RUN ||
+    const bool state = awdlSchedPaused || awdlCoexTxHalted || !awdlCoexStateReady(&sc->sc_ic) ||
         awdlCoexStationTransitionGen == sc->sc_generation || awdlSchedSpOff || !awdlCoexMultiActive ||
         awdlSchedAwdlOff() || (sc->sc_flags & (IWX_FLAG_HW_ERR | IWX_FLAG_SHUTDOWN | IWX_FLAG_RFKILL));
     if (planMoved || clockMoved || busy || state || !tu) {
@@ -21930,7 +21990,7 @@ awdlCoexListener(struct iwx_softc *sc, bool add)
             return EBUSY;
         if (awdlCoexBrokenGeneration == gen)
             return EIO;
-        if (awdlCoexStationReadyGen != gen || sc->sc_ic.ic_state != IEEE80211_S_RUN || awdlStopping ||
+        if (awdlCoexStationReadyGen != gen || !awdlCoexStateReady(&sc->sc_ic) || awdlStopping ||
             (sc->sc_flags & IWX_FLAG_SHUTDOWN))
             return ECANCELED;
     }
@@ -21973,8 +22033,10 @@ awdlCoexListener(struct iwx_softc *sc, bool add)
     }
     struct ieee80211com *ic = &sc->sc_ic;
     struct iwx_node *in = (struct iwx_node *)ic->ic_bss;
-    if (!in || !in->in_phyctxt)
-        return EINVAL;
+    const bool allowNoStationPhy = (add ? (awdlUnassoc && awdlCoexMulti && ic->ic_state == IEEE80211_S_SCAN) :
+        awdlCoexMultiActive);
+    if (!allowNoStationPhy && (!in || !in->in_phyctxt))
+        return add ? EINVAL : 0;
     if (awdlCoexGeneration != sc->sc_generation) {
         // A firmware restart dropped every context, ours included, and its station and queue.
         if (awdlCoexAdded)
@@ -22059,19 +22121,22 @@ awdlCoexListener(struct iwx_softc *sc, bool add)
     // operation, firmware and association, with no removal or detach meanwhile; the BSS node is fetched again.
     // The association this add is for: its node, the station's PHY context, and the station's MAC id.
     const struct ieee80211_node *addBss = ic->ic_bss;
-    const struct iwx_phy_ctxt *addStationPhy = in->in_phyctxt;
-    const uint32_t addStationMac = IWX_FW_CMD_ID_AND_COLOR(in->in_id, in->in_color);
+    const struct iwx_phy_ctxt *addStationPhy = in ? in->in_phyctxt : nullptr;
+    const uint32_t addStationMac = in ? IWX_FW_CMD_ID_AND_COLOR(in->in_id, in->in_color) : 0;
     auto stillWanted = [&]() {
         if (ic->ic_bss != addBss)
             return false;
         in = (struct iwx_node *)ic->ic_bss;
-        if (!in || in->in_phyctxt != addStationPhy || IWX_FW_CMD_ID_AND_COLOR(in->in_id, in->in_color) != addStationMac)
+        if (!in || (addStationPhy && (in->in_phyctxt != addStationPhy ||
+                                      IWX_FW_CMD_ID_AND_COLOR(in->in_id, in->in_color) != addStationMac)))
+            return false;
+        if (!addStationPhy && !awdlCoexStateReady(ic))
             return false;
         // A station transition withdraws eligibility before sleeping; removal
         // also changes the token so this add rolls back before the station goes.
         return tok == awdlCoexToken && gen == sc->sc_generation && awdlCoexStationReadyGen == gen &&
             awdlCoexStationTransitionGen != gen && !awdlStopping && !awdlCoexRemoveRequested &&
-            in && in->in_phyctxt;
+            (!addStationPhy || in->in_phyctxt);
     };
     // Its own context on channel 6 when asked for and allowed (the firmware marks 6 active, no radar, and
     // schedules bindings itself); otherwise the station's. Removal uses whichever add chose.
@@ -22127,13 +22192,16 @@ awdlCoexListener(struct iwx_softc *sc, bool add)
             awdlCoexMultiState = "fallback-same";
         }
     }
+    if (!multi && (!in || !in->in_phyctxt))
+        return add ? EINVAL : 0;
     struct iwx_phy_ctxt *phy = multi ? &sc->sc_phyctxt[kAwdlCoexPhyId] : in->in_phyctxt;
     struct iwx_binding_cmd bind;
     memset(&bind, 0, sizeof(bind));
     bind.id_and_color = htole32(IWX_FW_CMD_ID_AND_COLOR(phy->id, phy->color));
     bind.action = htole32(IWX_FW_CTXT_ACTION_MODIFY);
     bind.phy = htole32(IWX_FW_CMD_ID_AND_COLOR(phy->id, phy->color));
-    bind.macs[0] = htole32(IWX_FW_CMD_ID_AND_COLOR(in->in_id, in->in_color));
+    bind.macs[0] = multi ? htole32(IWX_FW_CTXT_INVALID) :
+        htole32(IWX_FW_CMD_ID_AND_COLOR(in->in_id, in->in_color));
     for (int i = 1; i < IWX_MAX_MACS_IN_BINDING; i++)
         bind.macs[i] = htole32(IWX_FW_CTXT_INVALID);
     bind.lmac_id = htole32(IEEE80211_IS_CHAN_2GHZ(phy->channel) ||
@@ -22343,7 +22411,7 @@ awdlCoexTxSetup(struct iwx_softc *sc)
     const int gen = sc->sc_generation;
     if (awdlCoexStationTransitionGen == gen || awdlCoexTxSettingUpGen == gen || awdlCoexRemovingGen == gen)
         return EBUSY;
-    if (awdlCoexStationReadyGen != gen || sc->sc_ic.ic_state != IEEE80211_S_RUN ||
+    if (awdlCoexStationReadyGen != gen || !awdlCoexStateReady(&sc->sc_ic) ||
         !awdlCoexAdded || awdlCoexGeneration != gen || awdlCoexRemoveRequested || awdlStopping ||
         (sc->sc_flags & IWX_FLAG_SHUTDOWN) || awdlCoexBrokenGeneration == gen)
         return ECANCELED;
@@ -22458,6 +22526,8 @@ awdlCoexTxSetup(struct iwx_softc *sc)
                     awdlCoexOrphanGen = gen;
                 } else {
                     iwx_reset_tx_ring(sc, &sc->txq[queue]);
+                    if (awdlUnassoc)
+                        iwx_free_tx_ring(sc, &sc->txq[queue]);
                 }
             }
         }
@@ -22499,9 +22569,11 @@ awdlCoexTxTeardown(struct iwx_softc *sc)
     // Only when the firmware has let go of the queue is the ring freed here, with its node references.
     // Otherwise it is kept as an orphan: a late completion or a later reset still knows it is ours.
     if (awdlCoexQueue >= 0 && awdlCoexQueue < int(nitems(sc->txq))) {
-        if (!flushErr && !rmErr)
+        if (!flushErr && !rmErr) {
             iwx_reset_tx_ring(sc, &sc->txq[awdlCoexQueue]);
-        else {
+            if (awdlUnassoc)
+                iwx_free_tx_ring(sc, &sc->txq[awdlCoexQueue]);
+        } else {
             awdlCoexOrphanQueue = awdlCoexQueue;
             awdlCoexOrphanGen = gen;
         }
@@ -22521,7 +22593,9 @@ awdlCoexTxSend(struct iwx_softc *sc)
 #if defined(ITL_AWDL_NATIVE)
     struct ieee80211com *ic = &sc->sc_ic;
     struct iwx_node *in = (struct iwx_node *)ic->ic_bss;
-    if (!in || !in->in_phyctxt || !in->in_phyctxt->channel)
+    struct ieee80211_channel *txChan = awdlCoexMultiActive ? sc->sc_phyctxt[kAwdlCoexPhyId].channel :
+        (in && in->in_phyctxt ? in->in_phyctxt->channel : nullptr);
+    if (!in || !txChan)
         return;
     const uint32_t token = awdlCoexToken;
     const int gen = sc->sc_generation;
@@ -22593,16 +22667,16 @@ awdlCoexTxSend(struct iwx_softc *sc)
         awdlCoexAddrApplied = !memcmp(sent, awdlCoexAddr, sizeof(sent));
         // MODIFY waited on the firmware: check everything again, and fetch the node afresh.
         in = (struct iwx_node *)ic->ic_bss;
+        txChan = awdlCoexMultiActive ? sc->sc_phyctxt[kAwdlCoexPhyId].channel :
+            (in && in->in_phyctxt ? in->in_phyctxt->channel : nullptr);
         if (!awdlCoexAddrApplied || token != awdlCoexToken || gen != sc->sc_generation || awdlStopping || !awdlCoexAdded ||
-            !awdlCoexTxStaAdded || ic->ic_state != IEEE80211_S_RUN || !in || !in->in_phyctxt ||
-            !in->in_phyctxt->channel) {
+            !awdlCoexTxStaAdded || !awdlCoexStateReady(ic) || !in || !txChan) {
             mbuf_freem(packet);
             return;
         }
     }
     // The firmware's regulatory decision stands: nothing is started on a channel it marks passive.
-    if (!awdlCoexChannelEligible(ic, awdlCoexMultiActive ? sc->sc_phyctxt[kAwdlCoexPhyId].channel :
-                                 in->in_phyctxt->channel, "before-send", gen)) {
+    if (!awdlCoexChannelEligible(ic, txChan, "before-send", gen)) {
         mbuf_freem(packet);
         return;
     }
@@ -22895,10 +22969,29 @@ iwx_newstate_task(void *psc)
         that->nativeDeferredState = false;
     }
 #endif
+    auto teardownUnassoc = [&]() -> bool {
+        if (!awdlUnassoc || !(awdlCoexAdded || awdlCoexAddingGen == generation || awdlCoexTxStaAdded ||
+                              awdlCoexRemovingGen == generation || awdlCoexTxSettingUpGen == generation))
+            return true;
+        (void)that->awdlSchedSpCancel(sc);
+        if (generation != sc->sc_generation || (sc->sc_flags & IWX_FLAG_SHUTDOWN))
+            return false;
+        if (that->awdlCoexListener(sc, false)) {
+            if (generation != sc->sc_generation || (sc->sc_flags & IWX_FLAG_SHUTDOWN))
+                return false;
+            awdlCoexBrokenGeneration = generation;
+            awdlCoexPublish();
+        }
+        return generation == sc->sc_generation && !(sc->sc_flags & IWX_FLAG_SHUTDOWN);
+    };
     if (ostate == IEEE80211_S_SCAN) {
         if (nstate == ostate) {
             if (sc->sc_flags & IWX_FLAG_SCANNING) {
                 //                refcnt_rele_wake(&sc->task_refs);
+                splx(s);
+                return;
+            }
+            if (!teardownUnassoc()) {
                 splx(s);
                 return;
             }
@@ -22960,6 +23053,9 @@ iwx_newstate_task(void *psc)
             return;
         }
     }
+
+    if (ostate == IEEE80211_S_SCAN && nstate != IEEE80211_S_SCAN && !teardownUnassoc())
+        goto out;
     
     switch (nstate) {
         case IEEE80211_S_INIT:
@@ -23076,7 +23172,20 @@ iwx_endscan(struct iwx_softc *sc)
         return;
     
     sc->sc_flags &= ~(IWX_FLAG_SCANNING | IWX_FLAG_BGSCAN);
+    ic->ic_wcl_scan_in_progress = false;
     ieee80211_end_scan(&ic->ic_if);
+#ifdef AIRPORT_WCL
+    // Debounce listener attach out of iwx_endscan (RX interrupt context): wait for back-to-back scans to settle.
+    if (awdlUnassoc && awdlCoexProbe && awdlCoexWant && awdlCoexMulti &&
+        ic->ic_state == IEEE80211_S_SCAN && (IC2IFP(ic)->if_flags & IFF_RUNNING) &&
+        !(sc->sc_flags & (IWX_FLAG_SCANNING | IWX_FLAG_BGSCAN | IWX_FLAG_SHUTDOWN | IWX_FLAG_HW_ERR | IWX_FLAG_RFKILL)) &&
+        !ic->ic_wcl_join_requested && !ic->ic_wcl_scan_requested) {
+        awdlUnassocIdleSinceUS = awdlUptimeUS();
+        awdlCoexStationReadyGen = sc->sc_generation;
+    } else {
+        awdlUnassocIdleSinceUS = 0;
+    }
+#endif
 }
 
 /*
@@ -24028,6 +24137,8 @@ iwx_init(struct _ifnet *ifp)
         return 0;
     }
     
+    ic->ic_awdl_unassoc_idle_scan = awdlUnassoc;
+    ic->ic_wcl_scan_in_progress = false;
     ieee80211_begin_scan(ifp);
     
     /*
@@ -24203,6 +24314,9 @@ iwx_stop(struct _ifnet *ifp)
     
     iwx_stop_device(sc);
 
+    awdlUnassocIdleSinceUS = 0;
+    ic->ic_awdl_data_busy = false;
+
     /* Firmware reset dropped all AWDL stations, TVQM queues, and sessions. */
     awdlCh6TxQueue = -1;
     awdlCh6TxStaAdded = false;
@@ -24232,6 +24346,7 @@ iwx_stop(struct _ifnet *ifp)
 #ifdef AIRPORT_WCL
     // A stopped firmware scan cannot deliver its completion event.
     ic->ic_flags &= ~(IEEE80211_F_BGSCAN | IEEE80211_F_ASCAN);
+    ic->ic_wcl_scan_in_progress = false;
     ic->ic_wcl_scan_requested = false;
     ic->ic_wcl_scan_active = false;
     ic->ic_wcl_scan_ssid_length = 0;
@@ -27375,6 +27490,9 @@ iwx_attach(struct iwx_softc *sc, struct pci_attach_args *pa)
         }
         awdlCoexStation44 = PE_parse_boot_argn("-itlawdlsta44", &dummy, sizeof(dummy));
         awdlCoexNoSharedBa = PE_parse_boot_argn("-itlawdlnosharedba", &dummy, sizeof(dummy));
+#ifdef AIRPORT_WCL
+        awdlUnassoc = awdlCoexMulti && itlResFlag("-itlawdlunassoc", 0);
+#endif
         awdlCoexMultiState = awdlCoexMulti ? "not-added" : "off";
         if (awdlCoexTx) {
             task_set(&awdlCoexTxTaskEntry, awdlCoexTxTask, sc, "awdlCoexTxTask");
