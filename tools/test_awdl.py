@@ -117,3 +117,6 @@ subprocess.run(["python3", str(root / "tests/awdl_rtg_decide.py")], check=True)
 subprocess.run(["python3", str(root / "tests/awdl_llw_teardown.py")], check=True)
 subprocess.run(["python3", str(root / "tests/awdl_umi_sync.py")], check=True)
 subprocess.run(["python3", str(root / "tests/btleadv_swirk_locking.py")], check=True)
+
+# The MLD firmware API (Meteor Lake): wire layouts, PNVM, and the AWDL translation against a model firmware.
+subprocess.run(["bash", str(root / "scripts/test_meteorlake.sh")], check=True)

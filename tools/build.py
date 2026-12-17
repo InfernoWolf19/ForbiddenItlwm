@@ -37,7 +37,9 @@ def main():
     a.add_argument('--target',choices=sorted(TARGETS),default='tahoe');a=a.parse_args();T=TARGETS[a.target]
     out=a.out;obj=out/'obj';obj.mkdir(parents=True,exist_ok=True)
     fw=R/'include/FwBinary.cpp'
-    if not fw.exists():subprocess.run([sys.executable,R/'scripts/zlib_compress_fw.py',fw,str(R/'itlwm/firmware')+'/'],check=True)
+    fw_dir=R/'itlwm/firmware'
+    fw_stale=(not fw.exists()) or any(p.stat().st_mtime > fw.stat().st_mtime for p in [fw_dir, *fw_dir.iterdir()] if p.is_file() or p==fw_dir)
+    if fw_stale:subprocess.run([sys.executable,R/'scripts/zlib_compress_fw.py',fw,str(fw_dir)+'/'],check=True)
     sdk=R/'MacKernelSDK'
     dirs=sorted({p.parent for p in R.rglob('*.h') if 'MacKernelSDK' not in p.parts and 'build' not in p.parts and not set(T['skip'])&set(p.parts)})
     info=obj/'_info.cpp'
