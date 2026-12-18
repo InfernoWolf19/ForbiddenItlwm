@@ -367,9 +367,9 @@ public:
     virtual IOReturn setPRIVATE_MAC(apple80211_private_mac_data *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
     virtual IOReturn setRESET_CHIP(apple80211_reset_command *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
     virtual IOReturn setCRASH(apple80211_crash_command *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
-    virtual IOReturn setRANGING_ENABLE(apple80211_ranging_enable_request_t *) AIRPORT_SKYWALK_OVERRIDE { return noteRanging(3); }
-    virtual IOReturn setRANGING_START(apple80211_ranging_start_request_t *) AIRPORT_SKYWALK_OVERRIDE { return noteRanging(4); }
-    virtual IOReturn setRANGING_AUTHENTICATE(apple80211_ranging_authenticate_request_t *) AIRPORT_SKYWALK_OVERRIDE { return noteRanging(5); }
+    virtual IOReturn setRANGING_ENABLE(apple80211_ranging_enable_request_t *) AIRPORT_SKYWALK_OVERRIDE;
+    virtual IOReturn setRANGING_START(apple80211_ranging_start_request_t *) AIRPORT_SKYWALK_OVERRIDE;
+    virtual IOReturn setRANGING_AUTHENTICATE(apple80211_ranging_authenticate_request_t *) AIRPORT_SKYWALK_OVERRIDE;
     virtual IOReturn setTKO_PARAMS(apple80211_tko_params *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
     virtual IOReturn setBTCOEX_PROFILE(apple80211_btcoex_profile *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
     virtual IOReturn setBTCOEX_PROFILE_ACTIVE(apple80211_btcoex_profile_active_data *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
@@ -585,16 +585,21 @@ private:
     IOTimerEventSource *scanSource;
 #ifndef AIRPORT_WCL
 public:
+    void free() override;
     void completeNativeScan();
 private:
     bool nativeScanPending;
     unsigned nativeScanPolls;
 #endif
 public:
-    // Watch Auto Unlock (#85): the ranging requests are still unsupported. Each call is counted in
-    // ItlwmRangingRequests, so a Watch attempt shows which of them macOS sends and how often.
+    // Watch Auto Unlock (#85): set RANGING_* requests are emulated so airportd delivers
+    // APPLE80211_M_RANGING_MEASUREMENT_DONE to sharingd (paired with DisableRanging).
     IOReturn noteRanging(unsigned which);
+    void completeRanging(IOTimerEventSource *sender);
+    void stopRangingTimer();
 private:
+    IOTimerEventSource *rangingSource;
+    uint8_t rangingSavedPeer[0x1c0];
     // Scan-result cursor: the MAC address of the last node returned, not a pointer kept between requests
     // (audit ST02: the node could be freed in between). include/ItlScanCursor.hpp.
     ItlScan::Cursor fScanCursor;

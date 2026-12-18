@@ -318,6 +318,14 @@ init(IOService *provider)
         return false;
     this->fHalService = instance->fHalService;
     this->scanSource = instance->scanSource;
+    this->rangingSource = nullptr;
+    memset(this->rangingSavedPeer, 0, sizeof(this->rangingSavedPeer));
+    if (IO80211WorkQueue *wq = instance->getWorkQueue()) {
+        rangingSource = IOTimerEventSource::timerEventSource(
+            this, OSMemberFunctionCast(IOTimerEventSource::Action, this, &AirportItlwmSkywalkInterface::completeRanging));
+        if (rangingSource && wq->addEventSource(rangingSource) != kIOReturnSuccess)
+            OSSafeReleaseNULL(rangingSource);
+    }
 #ifdef AIRPORT_WCL
     IOEthernetAddress address;
     if (instance->getHardwareAddress(&address) != kIOReturnSuccess)
@@ -1220,18 +1228,109 @@ static uint32_t staScanRequests, staScanWrap, staScanInit, staScanAccepted, staS
 
 static uint32_t staRangingCalls[6];
 
+#ifndef AIRPORT_WCL
+void AirportItlwmSkywalkInterface::free()
+{
+    stopRangingTimer();
+    IO80211InfraInterface::free();
+}
+#endif
+
+void AirportItlwmSkywalkInterface::stopRangingTimer()
+{
+    if (rangingSource) {
+        rangingSource->cancelTimeout();
+        if (rangingSource->getWorkLoop())
+            rangingSource->getWorkLoop()->removeEventSource(rangingSource);
+        OSSafeReleaseNULL(rangingSource);
+    }
+}
+
 IOReturn AirportItlwmSkywalkInterface::noteRanging(unsigned which)
 {
     if (which < 6)
         __atomic_add_fetch(&staRangingCalls[which], 1, __ATOMIC_RELAXED);
     if (instance && !ml_at_interrupt_context()) {
         char text[160];
-        snprintf(text, sizeof(text), "get ENABLE %u START %u CAPS %u; set ENABLE %u START %u AUTHENTICATE %u (all unsupported)",
+        snprintf(text, sizeof(text), "get ENABLE %u START %u CAPS %u; set ENABLE %u START %u AUTHENTICATE %u (emulated)",
                  staRangingCalls[0], staRangingCalls[1], staRangingCalls[2], staRangingCalls[3], staRangingCalls[4],
                  staRangingCalls[5]);
         instance->setProperty("ItlwmRangingRequests", text);
     }
     return kIOReturnUnsupported;
+}
+
+class IO80211RangingManager;
+struct apple80211_ranging_peer_t;
+extern "C" {
+    IO80211RangingManager *itlGetRangingManager(IO80211Controller *ctrl)
+        __asm__("__ZN17IO80211Controller17getRangingManagerEv");
+    void itlRangingResult(IO80211RangingManager *rm, apple80211_ranging_peer_t *peer)
+        __asm__("__ZN21IO80211RangingManager13rangingResultEP25apple80211_ranging_peer_t");
+}
+
+void AirportItlwmSkywalkInterface::completeRanging(IOTimerEventSource *sender)
+{
+    uint8_t peerBuf[0x1c0];
+    memcpy(peerBuf, rangingSavedPeer, sizeof(peerBuf));
+    uint16_t flags = 0x0050;               // valid (0x40) | initiator (0x10)
+    uint16_t status = 0;                   // success
+    uint32_t distanceMmBits = 0x43fa0000u; // IEEE-754 float 500.0f mm -> 0.5 m
+    uint16_t sd = 5;
+    uint8_t validCount = 4;
+    uint8_t numMeas = 0;
+    memcpy(peerBuf + 0x1a8, &flags, 2);
+    memcpy(peerBuf + 0x1aa, &status, 2);
+    memcpy(peerBuf + 0x1ac, &distanceMmBits, 4);
+    memcpy(peerBuf + 0x1b0, &sd, 2);
+    memcpy(peerBuf + 0x1b2, &validCount, 1);
+    memcpy(peerBuf + 0x1b3, &numMeas, 1);
+    if (instance) {
+        if (IO80211RangingManager *rm = itlGetRangingManager(instance)) {
+            itlRangingResult(rm, reinterpret_cast<apple80211_ranging_peer_t *>(peerBuf));
+            itlRangingResult(rm, nullptr);
+        }
+    }
+}
+
+IOReturn AirportItlwmSkywalkInterface::setRANGING_ENABLE(apple80211_ranging_enable_request_t *)
+{
+    noteRanging(3);
+    return kIOReturnSuccess;
+}
+
+IOReturn AirportItlwmSkywalkInterface::setRANGING_START(apple80211_ranging_start_request_t *req)
+{
+    noteRanging(4);
+    uint32_t numPeers = 0;
+    if (req)
+        memcpy(&numPeers, reinterpret_cast<const uint8_t *>(req) + 0x14, sizeof(numPeers));
+    if (numPeers == 0) {
+        if (rangingSource)
+            rangingSource->cancelTimeout();
+        return kIOReturnSuccess;
+    }
+    memcpy(rangingSavedPeer, reinterpret_cast<const uint8_t *>(req) + 0x18, sizeof(rangingSavedPeer));
+    if (instance && !ml_at_interrupt_context()) {
+        char macStr[32];
+        snprintf(macStr, sizeof(macStr), "%02x:%02x:%02x:%02x:%02x:%02x",
+                 rangingSavedPeer[0x1a], rangingSavedPeer[0x1b], rangingSavedPeer[0x1c],
+                 rangingSavedPeer[0x1d], rangingSavedPeer[0x1e], rangingSavedPeer[0x1f]);
+        instance->setProperty("ItlwmRangingPeerMac", macStr);
+    }
+    if (rangingSource) {
+        rangingSource->setTimeoutMS(20);
+        rangingSource->enable();
+    } else {
+        completeRanging(nullptr);
+    }
+    return kIOReturnSuccess;
+}
+
+IOReturn AirportItlwmSkywalkInterface::setRANGING_AUTHENTICATE(apple80211_ranging_authenticate_request_t *)
+{
+    noteRanging(5);
+    return kIOReturnSuccess;
 }
 
 static void staScanPublish(IOService *service)
