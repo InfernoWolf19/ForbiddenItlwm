@@ -197,6 +197,7 @@ void AirportItlwmSkywalkInterface::stopWCL()
             joinTimer->getWorkLoop()->removeEventSource(joinTimer);
         OSSafeReleaseNULL(joinTimer);
     }
+    stopRangingTimer();
     if (scanSource)
         scanSource->cancelTimeout();
     scanPending = joinPending = false;
@@ -267,6 +268,7 @@ void AirportItlwmSkywalkInterface::free()
     if (joinTimer)
         stopWCL();
     clearWCLScanResults();
+    stopRangingTimer();
     IO80211InfraProtocol::free();
 }
 
