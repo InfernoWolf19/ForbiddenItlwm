@@ -15,6 +15,7 @@
 #include <kern/thread_call.h>
 #include <mach/mach_time.h>
 #include <sys/vnode.h>
+#include <sys/sysctl.h>
 #include "BTLEAdvPatches.hpp"
 #include "BTLEAdvHci.hpp"
 #include "BTLEAdvVerify.hpp"
@@ -43,6 +44,43 @@ static bool patchIrkList {};
 static bool patchSwIrk {};
 static BTLEAdv::SwIrkTable swIrkTable {};
 static uint32_t swIrkResolved {}, swIrkFalAdds {}, swIrkConnRewrites {}, swIrkFull {};
+// -btleadvhfpcodec: enable WBS (mSBC), UWBS (AAC-ELD), and UWBSStereo in bluetoothd and
+// swallow Broadcom-only HFP VSCs (0xFC7E / 0xFC1C) before they reach Intel Bluetooth.
+static bool patchHfpCodec {};
+static uint32_t hfpCodecPages {}, hfpBm3AltPatched {}, hfpVscHandled {}, scoCount {};
+static int hfpScoLock {};
+static uint32_t hfpScoBlocked {};
+SYSCTL_INT(_kern, OID_AUTO, btleadv_hfp_lock,
+           CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+           &hfpScoLock, 0, "Block Bluetooth HFP SCO setup when 1");
+static void *scoInPipe {};
+static mach_vm_address_t orig_pipe_isoc_io {};
+static uint32_t scoInPipes {}, scoInPkts96 {}, scoOutPkts60 {};
+struct ScoReframerState {
+    uint8_t hciHdr[3] {};
+    uint8_t hciHdrGot {};
+    uint8_t hciNeed {};
+    uint8_t hciGot {};
+    uint8_t lastH0 {};
+    uint8_t lastH1 {};
+    bool active96 {};
+    bool synced {};
+    uint8_t lastSeq {};
+    uint8_t rxBuf[1024] {};
+    uint32_t rxLen {};
+    uint8_t outBuf[1024] {};
+    uint32_t outLen {};
+};
+static ScoReframerState scoReframer {};
+static void *scoOutPipe {};
+static uint32_t scoOutPipes {};
+static uint16_t hfpVscQueue[8] {};
+static uint8_t hfpVscHead {}, hfpVscTail {}, hfpVscCount {};
+static uint8_t savedScanEnable[9] {};
+static bool haveSavedScan {};
+static bool scoScanPaused {};
+static uint16_t activeScoHandle {};
+static uint32_t scoScanPauses {}, scoScanResumes {};
 static uint32_t irkPages {};
 static uint32_t irkAdds {}, irkRemoves {}, irkClears {}, irkUnknown {}, irkSkippedZero {}, irkSendFailures {};
 static uint32_t irkPrivacySent {}, irkResolutionSent {};
@@ -101,6 +139,49 @@ static void patched_cs_validate_page(vnode_t vp, memory_object_t pager, memory_o
                 if (patch.irkList)
                     __atomic_add_fetch(&irkPages, 1, __ATOMIC_RELAXED);
             }
+    if (patchHfpCodec && data) {
+        auto *p = static_cast<uint8_t *>(const_cast<void *>(data));
+        static const uint8_t retTrue[3] {0xb0, 0x01, 0xc3}; // movb $1, %al; retq
+        static const uint8_t sigWbs[16] {
+            0x55,0x48,0x89,0xe5,0xe8,0x31,0xfd,0x01,0x00,0x8b,0x88,0x34,0x03,0x00,0x00,0x8d
+        };
+        static const uint8_t sigUwbs[16] {
+            0x55,0x48,0x89,0xe5,0x41,0x56,0x53,0x48,0x83,0xec,0x20,0xe8,0xde,0xfc,0x01,0x00
+        };
+        static const uint8_t sigBm3Alt[21] {
+            0x45,0x31,0xff,0x80,0xfa,0x03,0x41,0x0f,0x94,0xc7,0x48,0x8b,0x06,
+            0x42,0x8d,0x34,0x7d,0x02,0x00,0x00,0x00
+        };
+        static const uint8_t sigAlt2[7] {0x45,0x00,0xff,0x41,0x80,0xc7,0x02};
+        static const uint8_t repAlt1[8] {0xbe,0x02,0x00,0x00,0x00,0x44,0x29,0xfe};
+        static const uint8_t repAlt2[7] {0x41,0xf6,0xdf,0x41,0x80,0xc7,0x02};
+        uint32_t applied = 0;
+        for (size_t off = 0; off + sizeof(sigWbs) <= PAGE_SIZE; ++off) {
+            if (memcmp(p + off, sigWbs, sizeof(sigWbs)) == 0) {
+                memcpy(p + off, retTrue, sizeof(retTrue));
+                applied++;
+                break;
+            }
+        }
+        for (size_t off = 0; off + sizeof(sigUwbs) <= PAGE_SIZE; ++off) {
+            if (memcmp(p + off, sigUwbs, sizeof(sigUwbs)) == 0) {
+                memcpy(p + off, retTrue, sizeof(retTrue));
+                applied++;
+                break;
+            }
+        }
+        if (applied > 0)
+            __atomic_add_fetch(&hfpCodecPages, applied, __ATOMIC_RELAXED);
+        for (size_t off = 0; off + 0x26 + sizeof(sigAlt2) <= PAGE_SIZE; ++off) {
+            if (memcmp(p + off, sigBm3Alt, sizeof(sigBm3Alt)) == 0 &&
+                memcmp(p + off + 0x26, sigAlt2, sizeof(sigAlt2)) == 0) {
+                memcpy(p + off + 0x0d, repAlt1, sizeof(repAlt1));
+                memcpy(p + off + 0x26, repAlt2, sizeof(repAlt2));
+                __atomic_add_fetch(&hfpBm3AltPatched, 1, __ATOMIC_RELAXED);
+                break;
+            }
+        }
+    }
     if (!keep)
         return;
     // Every recorded patch back, BlueToolFixup's included when its hook isn't in this chain. Only after a validation
@@ -275,6 +356,10 @@ static void publishVerify(thread_call_param_t, thread_call_param_t) {
         noteHook("BTLEAdvIrkLastAddStatus", uint32_t(__atomic_load_n(&irkLastAddStatus, __ATOMIC_RELAXED)));
         noteHook("BTLEAdvIrkPrivacyStatus", uint32_t(__atomic_load_n(&irkLastPrivacyStatus, __ATOMIC_RELAXED)));
         noteHook("BTLEAdvIrkResolutionStatus", uint32_t(__atomic_load_n(&irkLastResolutionStatus, __ATOMIC_RELAXED)));
+    }
+    if (patchHfpCodec) {
+        noteHook("BTLEAdvHfpCodecPages", __atomic_load_n(&hfpCodecPages, __ATOMIC_RELAXED));
+        noteHook("BTLEAdvHfpBm3AltPatched", __atomic_load_n(&hfpBm3AltPatched, __ATOMIC_RELAXED));
     }
 }
 
@@ -666,14 +751,213 @@ static IOReturn patched_device_request(void *that, IOService *provider, Standard
         }
 #endif
     }
+    if (patchHfpCodec && hciLength >= 3) {
+        const uint16_t hfpOp = BTLEAdv::hciOpcode(hci, hciLength);
+        if (hfpOp == BTLEAdv::kOpExtScanEnable && hciLength >= 9 && hciLock) {
+            IOLockLock(hciLock);
+            if (hci[3] == 1) {
+                lilu_os_memcpy(savedScanEnable, hci, 9);
+                haveSavedScan = true;
+            } else {
+                haveSavedScan = false;
+            }
+            IOLockUnlock(hciLock);
+            if (hci[3] == 1 && __atomic_load_n(&scoScanPaused, __ATOMIC_RELAXED)) {
+                uint8_t mod[9];
+                lilu_os_memcpy(mod, hci, 9);
+                mod[3] = 0;
+                auto *modBuf = IOBufferMemoryDescriptor::withBytes(mod, 9, kIODirectionOut);
+                const bool prepared = modBuf && modBuf->prepare(kIODirectionOut) == kIOReturnSuccess;
+                IrkMarkerCompletion *ctx = (prepared && completion) ?
+                    static_cast<IrkMarkerCompletion *>(IOMalloc(sizeof(IrkMarkerCompletion))) : nullptr;
+                if (!prepared || (completion && !ctx)) {
+                    if (prepared)
+                        modBuf->complete(kIODirectionOut);
+                    if (modBuf)
+                        modBuf->release();
+                    return kIOReturnNoMemory;
+                }
+                IOUSBHostCompletion *modCompletion = nullptr;
+                if (completion) {
+                    ctx->original = *completion;
+                    ctx->buffer = modBuf;
+                    ctx->originalLength = uint32_t(hciLength);
+                    ctx->wrapped = {ctx, irkMarkerDone, nullptr};
+                    modCompletion = &ctx->wrapped;
+                }
+                const IOReturn result = FunctionCast(patched_device_request, orig_device_request)(
+                    that, provider, request, nullptr, modBuf, length, modCompletion, timeout);
+                if (!completion) {
+                    modBuf->complete(kIODirectionOut);
+                    modBuf->release();
+                } else if (result != kIOReturnSuccess) {
+                    modBuf->complete(kIODirectionOut);
+                    modBuf->release();
+                    IOFree(ctx, sizeof(*ctx));
+                }
+                return result;
+            }
+        }
+        const bool blockSco = (hfpOp == 0x0428 || hfpOp == 0x043D) &&
+                              __atomic_load_n(&hfpScoLock, __ATOMIC_RELAXED) != 0;
+        if (blockSco || hfpOp == 0xFC7E || hfpOp == 0xFC1C) {
+            auto *markerBuf = IOBufferMemoryDescriptor::withBytes(BTLEAdv::kIrkMarker, sizeof(BTLEAdv::kIrkMarker), kIODirectionOut);
+            const bool prepared = markerBuf && markerBuf->prepare(kIODirectionOut) == kIOReturnSuccess;
+            IrkMarkerCompletion *ctx = (prepared && completion) ?
+                static_cast<IrkMarkerCompletion *>(IOMalloc(sizeof(IrkMarkerCompletion))) : nullptr;
+            if (!prepared || (completion && !ctx)) {
+                if (prepared)
+                    markerBuf->complete(kIODirectionOut);
+                if (markerBuf)
+                    markerBuf->release();
+                return kIOReturnNoMemory;
+            }
+            bool queued = false;
+            if (lengthLock) {
+                IOSimpleLockLock(lengthLock);
+                if (hfpVscCount < 8) {
+                    hfpVscQueue[hfpVscTail] = hfpOp;
+                    hfpVscTail = uint8_t((hfpVscTail + 1) & 7);
+                    hfpVscCount++;
+                    queued = true;
+                }
+                IOSimpleLockUnlock(lengthLock);
+            }
+            if (!queued) {
+                markerBuf->complete(kIODirectionOut);
+                markerBuf->release();
+                if (ctx)
+                    IOFree(ctx, sizeof(*ctx));
+                return kIOReturnNoResources;
+            }
+            StandardUSB::DeviceRequest markerRequest = request;
+            markerRequest.wLength = uint16_t(sizeof(BTLEAdv::kIrkMarker));
+            unsigned int markerLength = uint32_t(sizeof(BTLEAdv::kIrkMarker));
+            IOUSBHostCompletion *markerCompletion = nullptr;
+            if (completion) {
+                ctx->original = *completion;
+                ctx->buffer = markerBuf;
+                ctx->originalLength = uint32_t(hciLength);
+                ctx->wrapped = {ctx, irkMarkerDone, nullptr};
+                markerCompletion = &ctx->wrapped;
+            }
+            const IOReturn result = FunctionCast(patched_device_request, orig_device_request)(
+                that, provider, markerRequest, nullptr, markerBuf, markerLength, markerCompletion, timeout);
+            if (!completion) {
+                markerBuf->complete(kIODirectionOut);
+                markerBuf->release();
+            } else if (result != kIOReturnSuccess) {
+                markerBuf->complete(kIODirectionOut);
+                markerBuf->release();
+                IOFree(ctx, sizeof(*ctx));
+            }
+            if (result == kIOReturnSuccess) {
+                if (blockSco)
+                    noteHook("BTLEAdvHfpScoBlocked", bumpCounter(hfpScoBlocked));
+                else
+                    noteHook("BTLEAdvHfpVscHandled", bumpCounter(hfpVscHandled));
+            }
+            return result;
+        }
+        if (hfpOp == 0x0428 && hciLength >= 18) {
+            const uint32_t voice = uint32_t(hci[15]) | (uint32_t(hci[16]) << 8);
+            noteHook("BTLEAdvScoLastOp", hfpOp);
+            noteHook("BTLEAdvScoLastVoice", voice);
+            noteHook("BTLEAdvScoCount", bumpCounter(scoCount));
+            if (hciLength == 20 && (hci[15] & 0x03) == 0x03) {
+                if (lengthLock) {
+                    IOSimpleLockLock(lengthLock);
+                    scoReframer = {};
+                    IOSimpleLockUnlock(lengthLock);
+                }
+                if (!__atomic_exchange_n(&scoScanPaused, true, __ATOMIC_RELAXED)) {
+                    (void)sendExtra(that, provider, request, BTLEAdv::kScanDisable, sizeof(BTLEAdv::kScanDisable), timeout);
+                    noteHook("BTLEAdvScoScanPauses", bumpCounter(scoScanPauses));
+                }
+                uint8_t mod[20];
+                lilu_os_memcpy(mod, hci, 20);
+                const uint16_t origPkt = uint16_t(mod[18]) | (uint16_t(mod[19]) << 8);
+                const uint16_t newPkt = (origPkt & ~uint16_t(0x0040)) | uint16_t(0x0380);
+                mod[18] = uint8_t(newPkt & 0xFF);
+                mod[19] = uint8_t((newPkt >> 8) & 0xFF);
+                const uint16_t lat = uint16_t(mod[13]) | (uint16_t(mod[14]) << 8);
+                if (lat > 13) {
+                    mod[13] = 13;
+                    mod[14] = 0;
+                }
+                noteHook("BTLEAdvScoOrigPktType", origPkt);
+                noteHook("BTLEAdvScoNewPktType", newPkt);
+                auto *modBuf = IOBufferMemoryDescriptor::withBytes(mod, 20, kIODirectionOut);
+                const bool prepared = modBuf && modBuf->prepare(kIODirectionOut) == kIOReturnSuccess;
+                IrkMarkerCompletion *ctx = (prepared && completion) ?
+                    static_cast<IrkMarkerCompletion *>(IOMalloc(sizeof(IrkMarkerCompletion))) : nullptr;
+                if (!prepared || (completion && !ctx)) {
+                    if (prepared)
+                        modBuf->complete(kIODirectionOut);
+                    if (modBuf)
+                        modBuf->release();
+                    return kIOReturnNoMemory;
+                }
+                IOUSBHostCompletion *modCompletion = nullptr;
+                if (completion) {
+                    ctx->original = *completion;
+                    ctx->buffer = modBuf;
+                    ctx->originalLength = uint32_t(hciLength);
+                    ctx->wrapped = {ctx, irkMarkerDone, nullptr};
+                    modCompletion = &ctx->wrapped;
+                }
+                const IOReturn result = FunctionCast(patched_device_request, orig_device_request)(
+                    that, provider, request, nullptr, modBuf, length, modCompletion, timeout);
+                if (!completion) {
+                    modBuf->complete(kIODirectionOut);
+                    modBuf->release();
+                } else if (result != kIOReturnSuccess) {
+                    modBuf->complete(kIODirectionOut);
+                    modBuf->release();
+                    IOFree(ctx, sizeof(*ctx));
+                }
+                return result;
+            }
+        } else if (hfpOp == 0x043D && hciLength >= 25) {
+            const uint32_t voice = uint32_t(hci[13]) | (uint32_t(hci[18]) << 8) | (uint32_t(hci[23]) << 16);
+            noteHook("BTLEAdvScoLastOp", hfpOp);
+            noteHook("BTLEAdvScoLastVoice", voice);
+            noteHook("BTLEAdvScoCount", bumpCounter(scoCount));
+        } else if (hfpOp == 0x0406 && hciLength >= 5) {
+            const uint16_t discHandle = uint16_t((hci[3] | (hci[4] << 8)) & 0x0fff);
+            const uint16_t curSco = __atomic_load_n(&activeScoHandle, __ATOMIC_RELAXED);
+            if ((curSco == 0 || discHandle == curSco) && __atomic_load_n(&scoScanPaused, __ATOMIC_RELAXED)) {
+                __atomic_store_n(&scoScanPaused, false, __ATOMIC_RELAXED);
+                __atomic_store_n(&activeScoHandle, 0, __ATOMIC_RELAXED);
+                const IOReturn result = FunctionCast(patched_device_request, orig_device_request)(
+                    that, provider, request, data, descriptor, length, completion, timeout);
+                uint8_t scanCopy[9] = {};
+                bool restoreScan = false;
+                if (hciLock) {
+                    IOLockLock(hciLock);
+                    restoreScan = haveSavedScan;
+                    if (restoreScan)
+                        lilu_os_memcpy(scanCopy, savedScanEnable, sizeof(scanCopy));
+                    IOLockUnlock(hciLock);
+                }
+                if (restoreScan)
+                    (void)sendExtra(that, provider, request, scanCopy, sizeof(scanCopy), timeout);
+                noteHook("BTLEAdvScoScanResumes", bumpCounter(scoScanResumes));
+                return result;
+            }
+        }
+    }
     if (patchIrkList && hciLength >= 3) {
         const uint16_t op = BTLEAdv::hciOpcode(hci, hciLength);
         if (op == BTLEAdv::kOpHciReset) {
             __atomic_store_n(&irkResolutionOn, false, __ATOMIC_RELAXED);
+            __atomic_store_n(&scoScanPaused, false, __ATOMIC_RELAXED);
+            __atomic_store_n(&activeScoHandle, 0, __ATOMIC_RELAXED);
             if (lengthLock) {
                 IOSimpleLockLock(lengthLock);
                 BTLEAdv::clearIrkMarkers(irkQueue);
                 irkMarkerSinceNs = 0;
+                hfpVscHead = hfpVscTail = hfpVscCount = 0;
                 if (patchSwIrk)
                     swIrkTable.clear();
                 IOSimpleLockUnlock(lengthLock);
@@ -874,6 +1158,17 @@ static void captureInterruptPipe(void *that, StandardUSB::EndpointDescriptor con
         interruptPipe = that;
         // Shows in reports that the fix has a pipe to work with (#71).
         noteHook("BTLEAdvEventPipes", bumpCounter(eventPipes));
+    } else if (patchHfpCodec && (bytes[2] & 0x80) && (bytes[3] & 0x03) == 0x01) {
+        __atomic_store_n(&scoInPipe, that, __ATOMIC_RELAXED);
+        if (lengthLock) {
+            IOSimpleLockLock(lengthLock);
+            scoReframer = {};
+            IOSimpleLockUnlock(lengthLock);
+        }
+        noteHook("BTLEAdvScoInPipes", bumpCounter(scoInPipes));
+    } else if (patchHfpCodec && !(bytes[2] & 0x80) && (bytes[3] & 0x03) == 0x01) {
+        __atomic_store_n(&scoOutPipe, that, __ATOMIC_RELAXED);
+        noteHook("BTLEAdvScoOutPipes", bumpCounter(scoOutPipes));
     }
 }
 
@@ -1029,6 +1324,7 @@ static void rewriteCompletion(void *owner, void *parameter, IOReturn status, uin
                         swConnRewrote = BTLEAdv::SwIrkTable::rewriteEnhancedConnCompleteWithIdentity(event, size, idType, idAddr);
                 }
             }
+            bool scoBufRewrote = false;
             if (patchIrkList || delayed->lengthWrapped) {
                 IOSimpleLockLock(lengthLock);
                 if (patchIrkList) {
@@ -1054,6 +1350,50 @@ static void rewriteCompletion(void *owner, void *parameter, IOReturn status, uin
                     rewritten = BTLEAdv::rewriteEvent(lengthState, event, size);
                 IOSimpleLockUnlock(lengthLock);
             }
+            if (patchHfpCodec) {
+                IOSimpleLockLock(lengthLock);
+                if (event[0] == 0x2C && size >= 5 && event[2] == 0x00) {
+                    const uint16_t h = uint16_t((event[3] | (event[4] << 8)) & 0x0fff);
+                    __atomic_store_n(&activeScoHandle, h, __ATOMIC_RELAXED);
+                }
+                if (event[0] == BTLEAdv::kEvtDisconnectionComplete && size >= 6 && event[2] == 0x00) {
+                    const uint16_t h = uint16_t((event[3] | (event[4] << 8)) & 0x0fff);
+                    const uint16_t trackedSco = __atomic_load_n(&activeScoHandle, __ATOMIC_RELAXED);
+                    if (trackedSco != 0 && h == trackedSco) {
+                        __atomic_store_n(&activeScoHandle, 0, __ATOMIC_RELAXED);
+                        __atomic_store_n(&scoScanPaused, false, __ATOMIC_RELAXED);
+                    }
+                }
+                if (!irkRewrote && event[0] == 0x0E && size >= 6 && event[3] == 0x01 && event[4] == 0x10 &&
+                    hfpVscCount > 0) {
+                    const uint16_t vscOp = hfpVscQueue[hfpVscHead];
+                    hfpVscHead = uint8_t((hfpVscHead + 1) & 7);
+                    hfpVscCount--;
+                    if (vscOp == 0x0428 || vscOp == 0x043D) {
+                        event[0] = 0x0F; // HCI_Command_Status
+                        event[1] = 4;
+                        event[2] = 0x0C; // Command Disallowed
+                        event[3] = 0x01; // Num_HCI_Command_Packets
+                        event[4] = uint8_t(vscOp & 0xFF);
+                        event[5] = uint8_t((vscOp >> 8) & 0xFF);
+                    } else {
+                        event[1] = 4;
+                        event[3] = uint8_t(vscOp & 0xFF);
+                        event[4] = uint8_t((vscOp >> 8) & 0xFF);
+                        event[5] = 0x00;
+                    }
+                    rewritten = 6;
+                    irkRewrote = true;
+                }
+                if (!irkRewrote && event[0] == 0x0E && size >= 13 &&
+                    event[3] == 0x05 && event[4] == 0x10 && event[5] == 0x00 && event[8] > 60) {
+                    event[8] = 60;
+                    scoBufRewrote = true;
+                }
+                IOSimpleLockUnlock(lengthLock);
+            }
+            if (scoBufRewrote)
+                noteHook("BTLEAdvHfpScoBufClamped", 60);
             if (newlyResolved)
                 noteHook("BTLEAdvSwIrkResolved", bumpCounter(swIrkResolved));
             if (irkRewrote) {
@@ -1091,6 +1431,8 @@ static void rewriteCompletion(void *owner, void *parameter, IOReturn status, uin
             } else if (swConnRewrote) {
                 if (buffer->writeBytes(0, event, size) == size)
                     noteHook("BTLEAdvSwIrkConnRewrites", bumpCounter(swIrkConnRewrites));
+            } else if (scoBufRewrote) {
+                (void)buffer->writeBytes(0, event, size);
             } else if (patchScanning &&
                        bytesTransferred >= BTLEAdv::kExtAdvMinEventLength &&
                        bytesTransferred <= BTLEAdv::kMaxHciEventLength &&
@@ -1179,6 +1521,8 @@ static IOReturn patched_pipe_io(void *that, IOMemoryDescriptor *dataBuffer, uint
         // Extended scanning: every read that can hold an extended advertising report (channel stamp).
         if (patchScanning && bufferLength >= BTLEAdv::kExtAdvMinEventLength)
             wrap = true;
+        if (patchHfpCodec && bufferLength >= BTLEAdv::kDataLengthEventLength)
+            wrap = true;
         if (wrap) {
             for (auto &slot : completionPool) {
                 if (!slot.inUse) {
@@ -1228,6 +1572,166 @@ static IOReturn patched_pipe_io(void *that, IOMemoryDescriptor *dataBuffer, uint
     return FunctionCast(patched_pipe_io, orig_pipe_io)(that, dataBuffer, bytesTransferred, completion, completionTimeoutMs);
 }
 
+struct ScoIsocCompletion {
+    IOUSBHostIsochronousCompletion original;
+    IOMemoryDescriptor *buffer;
+    uint32_t frameListCount;
+    IOUSBHostIsochronousCompletion wrapped;
+};
+
+static void scoIsocReadDone(void *owner, void *, IOReturn status, IOUSBHostIsochronousFrame *frameList) {
+    auto *ctx = static_cast<ScoIsocCompletion *>(owner);
+    const IOUSBHostIsochronousCompletion original = ctx->original;
+    IOMemoryDescriptor *buffer = ctx->buffer;
+    const uint32_t frameListCount = ctx->frameListCount;
+    IOFree(ctx, sizeof(*ctx));
+
+    if ((status == kIOReturnSuccess || status == kIOReturnUnderrun) &&
+        frameList && buffer && frameListCount > 0 && lengthLock &&
+        buffer->prepare(kIODirectionInOut) == kIOReturnSuccess) {
+        bool active = false;
+        uint32_t offset = 0;
+
+        for (uint32_t i = 0; i < frameListCount; i++) {
+            const uint32_t req = frameList[i].requestCount;
+            const uint32_t comp = frameList[i].completeCount;
+            if ((frameList[i].status == kIOReturnSuccess || frameList[i].status == kIOReturnUnderrun) && comp > 0) {
+                uint8_t tmp[128];
+                const uint32_t toRead = min(comp, uint32_t(sizeof(tmp)));
+                const uint32_t got = uint32_t(buffer->readBytes(offset, tmp, toRead));
+                IOSimpleLockLock(lengthLock);
+                for (uint32_t j = 0; j < got; j++) {
+                    const uint8_t b = tmp[j];
+                    if (scoReframer.hciHdrGot < 3) {
+                        scoReframer.hciHdr[scoReframer.hciHdrGot++] = b;
+                        if (scoReframer.hciHdrGot == 3) {
+                            scoReframer.hciNeed = scoReframer.hciHdr[2];
+                            scoReframer.hciGot = 0;
+                            if (scoReframer.hciNeed == 0)
+                                scoReframer.hciHdrGot = 0;
+                        }
+                    } else {
+                        if (scoReframer.hciNeed > 0 && scoReframer.hciNeed != 60) {
+                            scoReframer.active96 = true;
+                            scoReframer.lastH0 = scoReframer.hciHdr[0];
+                            scoReframer.lastH1 = scoReframer.hciHdr[1] & 0x0F;
+                            if (scoReframer.rxLen >= sizeof(scoReframer.rxBuf)) {
+                                memmove(scoReframer.rxBuf, scoReframer.rxBuf + 1, sizeof(scoReframer.rxBuf) - 1);
+                                scoReframer.rxLen = sizeof(scoReframer.rxBuf) - 1;
+                            }
+                            scoReframer.rxBuf[scoReframer.rxLen++] = b;
+                        }
+                        scoReframer.hciGot++;
+                        if (scoReframer.hciGot >= scoReframer.hciNeed) {
+                            if (scoReframer.hciNeed > 0 && scoReframer.hciNeed != 60)
+                                scoInPkts96++;
+                            scoReframer.hciHdrGot = 0;
+                        }
+                    }
+                }
+                IOSimpleLockUnlock(lengthLock);
+            }
+            offset += req;
+        }
+
+        IOSimpleLockLock(lengthLock);
+        active = scoReframer.active96;
+        if (active) {
+            while (scoReframer.rxLen >= 60) {
+                if (!scoReframer.synced) {
+                    if (scoReframer.rxLen < 180)
+                        break;
+                    const uint8_t d1 = uint8_t(scoReframer.rxBuf[60] - scoReframer.rxBuf[0]);
+                    const uint8_t d2 = uint8_t(scoReframer.rxBuf[120] - scoReframer.rxBuf[60]);
+                    if (d1 >= 1 && d1 <= 2 && d2 >= 1 && d2 <= 2 &&
+                        scoReframer.rxBuf[1] >= 10 && scoReframer.rxBuf[1] <= 58 &&
+                        scoReframer.rxBuf[61] >= 10 && scoReframer.rxBuf[61] <= 58 &&
+                        scoReframer.rxBuf[121] >= 10 && scoReframer.rxBuf[121] <= 58) {
+                        scoReframer.synced = true;
+                        scoReframer.lastSeq = uint8_t(scoReframer.rxBuf[0] - 1);
+                    } else {
+                        memmove(scoReframer.rxBuf, scoReframer.rxBuf + 1, scoReframer.rxLen - 1);
+                        scoReframer.rxLen--;
+                    }
+                } else {
+                    if (uint8_t(scoReframer.rxBuf[0] - scoReframer.lastSeq) > 16 || scoReframer.rxBuf[1] > 58) {
+                        scoReframer.synced = false;
+                        continue;
+                    }
+                    if (scoReframer.outLen + 63 <= sizeof(scoReframer.outBuf)) {
+                        scoReframer.outBuf[scoReframer.outLen++] = scoReframer.lastH0;
+                        scoReframer.outBuf[scoReframer.outLen++] = scoReframer.lastH1;
+                        scoReframer.outBuf[scoReframer.outLen++] = 60;
+                        lilu_os_memcpy(scoReframer.outBuf + scoReframer.outLen, scoReframer.rxBuf, 60);
+                        scoReframer.outLen += 60;
+                        scoReframer.lastSeq = scoReframer.rxBuf[0];
+                        memmove(scoReframer.rxBuf, scoReframer.rxBuf + 60, scoReframer.rxLen - 60);
+                        scoReframer.rxLen -= 60;
+                        scoOutPkts60++;
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+        IOSimpleLockUnlock(lengthLock);
+
+        if (active) {
+            offset = 0;
+            for (uint32_t i = 0; i < frameListCount; i++) {
+                const uint32_t req = frameList[i].requestCount;
+                uint8_t chunk[128];
+                uint32_t take = 0;
+                IOSimpleLockLock(lengthLock);
+                take = min(req, min(scoReframer.outLen, uint32_t(sizeof(chunk))));
+                if (take > 0) {
+                    lilu_os_memcpy(chunk, scoReframer.outBuf, take);
+                    if (scoReframer.outLen > take)
+                        memmove(scoReframer.outBuf, scoReframer.outBuf + take, scoReframer.outLen - take);
+                    scoReframer.outLen -= take;
+                }
+                IOSimpleLockUnlock(lengthLock);
+                if (take > 0)
+                    buffer->writeBytes(offset, chunk, take);
+                frameList[i].completeCount = take;
+                frameList[i].status = kIOReturnSuccess;
+                offset += req;
+            }
+        }
+
+        buffer->complete(kIODirectionInOut);
+    }
+
+    if (original.action)
+        original.action(original.owner, original.parameter, status, frameList);
+}
+
+static IOReturn patched_pipe_isoc_io(void *that, IOMemoryDescriptor *dataBuffer, IOUSBHostIsochronousFrame *frameList,
+                                     uint32_t frameListCount, uint64_t firstFrameNumber,
+                                     IOUSBHostIsochronousCompletion *completion) {
+    if (patchHfpCodec && that == __atomic_load_n(&scoOutPipe, __ATOMIC_RELAXED)) {
+        return FunctionCast(patched_pipe_isoc_io, orig_pipe_isoc_io)(
+            that, dataBuffer, frameList, frameListCount, 0, completion);
+    }
+    if (patchHfpCodec && that == __atomic_load_n(&scoInPipe, __ATOMIC_RELAXED) &&
+        dataBuffer && frameList && frameListCount > 0 && completion && lengthLock) {
+        auto *ctx = static_cast<ScoIsocCompletion *>(IOMalloc(sizeof(ScoIsocCompletion)));
+        if (ctx) {
+            ctx->original = *completion;
+            ctx->buffer = dataBuffer;
+            ctx->frameListCount = frameListCount;
+            ctx->wrapped = {ctx, scoIsocReadDone, nullptr};
+            const IOReturn result = FunctionCast(patched_pipe_isoc_io, orig_pipe_isoc_io)(
+                that, dataBuffer, frameList, frameListCount, 0, &ctx->wrapped);
+            if (result != kIOReturnSuccess)
+                IOFree(ctx, sizeof(*ctx));
+            return result;
+        }
+    }
+    return FunctionCast(patched_pipe_isoc_io, orig_pipe_isoc_io)(
+        that, dataBuffer, frameList, frameListCount, firstFrameNumber, completion);
+}
+
 static const char *usbHostPaths[] {"/System/Library/Extensions/IOUSBHostFamily.kext/Contents/MacOS/IOUSBHostFamily"};
 static KernelPatcher::KextInfo usbHostInfo {"com.apple.iokit.IOUSBHostFamily", usbHostPaths, 1, {true}, {}, KernelPatcher::KextInfo::Unloaded};
 static const char *apfsPaths[] {"/System/Library/Extensions/apfs.kext/Contents/MacOS/apfs"};
@@ -1269,8 +1773,13 @@ PluginConfiguration ADDPR(config) {
         patchLocalKeys = checkKernelArgument("-btleadvlocalkeys");
         patchIrkList = checkKernelArgument("-btleadvirklist");
         patchSwIrk = patchIrkList && checkKernelArgument("-btleadvswirk");
+        patchHfpCodec = checkKernelArgument("-btleadvhfpcodec");
         if (patchSwIrk)
             noteHook("BTLEAdvSwIrkEnabled", 1);
+        if (patchHfpCodec) {
+            sysctl_register_oid(&sysctl__kern_btleadv_hfp_lock);
+            noteHook("BTLEAdvHfpCodecEnabled", 1);
+        }
         {
             uint32_t sched = 0;
             advLogOn = checkKernelArgument("-btleadvlog") ||
@@ -1435,6 +1944,15 @@ PluginConfiguration ADDPR(config) {
             if (!configRouted && !initRouted)
                 SYSLOG("btleadv", "failed to route pipe creation");
             noteHook("BTLEAdvPipeHooks", (configRouted ? 1U : 0U) | (initRouted ? 2U : 0U) | (ioRouted ? 4U : 0U));
+            KernelPatcher::RouteRequest isocRoute(
+                "__ZN13IOUSBHostPipe2ioEP18IOMemoryDescriptorP25IOUSBHostIsochronousFramejyP30IOUSBHostIsochronousCompletion",
+                patched_pipe_isoc_io, orig_pipe_isoc_io);
+            const bool isocRouted = patcher.routeMultiple(index, &isocRoute, 1, address, size);
+            if (!isocRouted) {
+                SYSLOG("btleadv", "failed to route pipe isoc io");
+                patcher.clearError();
+            }
+            noteHook("BTLEAdvScoIsocHooked", isocRouted ? 1U : 0U);
         });
     }
 };
